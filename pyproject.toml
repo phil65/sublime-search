@@ -50,7 +50,6 @@ Source = "https://github.com/phil65/sublime-search"
 dev = ["maturin>=1.8,<2.0", "pytest", "pytest-cov"]
 
 docs = [
-  "mkdocs-material",
   "mknodes>=4.0.0; python_full_version >= '3.13'",
   # Only add below (Copier)
 ]
