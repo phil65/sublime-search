@@ -45,7 +45,11 @@ fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 #[pyfunction]
-#[pyo3(signature = (pattern, instring, adj_bonus=5, sep_bonus=10, camel_bonus=10, lead_penalty=-3, max_lead_penalty=-9, unmatched_penalty=-1))]
+#[pyo3(
+    signature = (pattern, instring, adj_bonus=5, sep_bonus=10, camel_bonus=10, lead_penalty=-3, max_lead_penalty=-9, unmatched_penalty=-1),
+    // PyO3 renders negative defaults as `...`: spelled out so help() and stubtest see them
+    text_signature = "(pattern, instring, adj_bonus=5, sep_bonus=10, camel_bonus=10, lead_penalty=-3, max_lead_penalty=-9, unmatched_penalty=-1)"
+)]
 fn fuzzy_match(
     pattern: &str,
     instring: &str,

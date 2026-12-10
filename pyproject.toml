@@ -47,7 +47,7 @@ Issues = "https://github.com/phil65/sublime-search/issues"
 Source = "https://github.com/phil65/sublime-search"
 
 [dependency-groups]
-dev = ["maturin>=1.8,<2.0", "pytest", "pytest-cov"]
+dev = ["maturin>=1.8,<2.0", "mypy>=2.4", "pytest", "pytest-cov"]
 
 docs = [
   "mknodes>=4.0.0; python_full_version >= '3.13'",

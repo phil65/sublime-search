@@ -2,6 +2,30 @@
 
 from __future__ import annotations
 
+from typing import final
+
+__all__ = [
+    "RetryableError",
+    "fuzzy_match",
+    "get_best_matches",
+    "fuzzy_match_simple",
+    "replace_content",
+    "try_replace_content",
+    "trim_diff",
+    "parse_locationless_diff",
+    "apply_diff_hunks",
+    "apply_diff_hunks_with_hint",
+    "try_apply_diff_hunks",
+    "StreamingFuzzyMatcher",
+    "MatchRange",
+    "ReplaceResult",
+    "TryReplaceResult",
+    "FuzzyMatchInfo",
+    "DiffHunk",
+    "HunkResult",
+    "ApplyDiffResult",
+]
+
 class RetryableError(Exception):
     """Error that indicates the operation should be retried with corrected input.
 
@@ -27,6 +51,7 @@ class RetryableError(Exception):
 
     ...
 
+@final
 class MatchRange:
     """Represents a text range with start and end byte offsets."""
 
@@ -41,8 +66,9 @@ class MatchRange:
         ...
 
     def __repr__(self) -> str: ...
-    def __eq__(self, other: MatchRange) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
 
+@final
 class StreamingFuzzyMatcher:
     """A streaming fuzzy matcher that processes text chunks incrementally.
 
@@ -58,7 +84,7 @@ class StreamingFuzzyMatcher:
         >>> print(result)  # MatchRange with the match location
     """
 
-    def __init__(self, source_text: str) -> None:
+    def __new__(cls, source_text: str) -> StreamingFuzzyMatcher:
         """Create a new streaming fuzzy matcher for the given source text.
 
         Args:
@@ -121,6 +147,7 @@ class StreamingFuzzyMatcher:
         """Returns the source lines."""
         ...
 
+@final
 class ReplaceResult:
     """Result of a successful replacement operation."""
 
@@ -151,6 +178,7 @@ class ReplaceResult:
 
     def __repr__(self) -> str: ...
 
+@final
 class FuzzyMatchInfo:
     """Information about a fuzzy match when replacement fails."""
 
@@ -181,6 +209,7 @@ class FuzzyMatchInfo:
 
     def __repr__(self) -> str: ...
 
+@final
 class TryReplaceResult:
     """Result from try_replace_content - success or failure with details."""
 
@@ -227,6 +256,7 @@ class TryReplaceResult:
     def __repr__(self) -> str: ...
     def __bool__(self) -> bool: ...
 
+@final
 class DiffHunk:
     """A single diff hunk representing one edit operation."""
 
@@ -247,6 +277,7 @@ class DiffHunk:
 
     def __repr__(self) -> str: ...
 
+@final
 class HunkResult:
     """Result of applying a single hunk."""
 
@@ -278,6 +309,7 @@ class HunkResult:
     def __repr__(self) -> str: ...
     def __bool__(self) -> bool: ...
 
+@final
 class ApplyDiffResult:
     """Result of applying all diff hunks."""
 

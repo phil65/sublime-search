@@ -19,6 +19,19 @@ permissions:
   contents: read
 
 jobs:
+  stubs:
+    name: Stubs match the extension (stubtest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+      - name: Build extension & compare it with _sublime_search.pyi
+        run: |
+          uv python install 3.14
+          uv sync --python 3.14 --group dev
+          uv run --no-sync python -m mypy.stubtest sublime_search._sublime_search
+
   linux:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
@@ -169,7 +182,7 @@ jobs:
     name: Release
     runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    needs: [linux, musllinux, windows, macos, sdist]
+    needs: [stubs, linux, musllinux, windows, macos, sdist]
     permissions:
       # Use to sign the release artifacts
       id-token: write
