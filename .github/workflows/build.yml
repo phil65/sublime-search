@@ -32,6 +32,28 @@ jobs:
           uv sync --python 3.14 --group dev
           uv run --no-sync python -m mypy.stubtest sublime_search._sublime_search
 
+  abi3:
+    # The abi3 wheel is what Pythons without a version-specific wheel (3.16+) install.
+    # 3.16 is a pre-release: allowed to fail.
+    name: abi3 wheel on Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.python-version == '3.16' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.14", "3.16"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+      - name: Build the abi3 wheel, install it and run the tests
+        run: |
+          uv python install ${{ matrix.python-version }}
+          uvx maturin build --release --out dist-abi3 --features pyo3/abi3-py311
+          uv venv -p ${{ matrix.python-version }}
+          uv pip install pytest dist-abi3/*-abi3-*.whl
+          SKIP_RUST_BUILD=1 .venv/bin/python -m pytest -q tests
+
   linux:
     runs-on: ${{ matrix.platform.runner }}
     strategy:
@@ -59,6 +81,13 @@ jobs:
         with:
           target: ${{ matrix.platform.target }}
           args: --release --out dist --find-interpreter
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          manylinux: auto
+      - name: Build abi3 wheel (fallback for Pythons without a version-specific wheel, e.g. 3.16)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --features pyo3/abi3-py311
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
           manylinux: auto
       - name: Upload wheels
@@ -90,6 +119,13 @@ jobs:
         with:
           target: ${{ matrix.platform.target }}
           args: --release --out dist --find-interpreter
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          manylinux: musllinux_1_2
+      - name: Build abi3 wheel (fallback for Pythons without a version-specific wheel, e.g. 3.16)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --features pyo3/abi3-py311
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
           manylinux: musllinux_1_2
       - name: Upload wheels
@@ -125,6 +161,12 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: --release --out dist --find-interpreter
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Build abi3 wheel (fallback for Pythons without a version-specific wheel, e.g. 3.16)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --features pyo3/abi3-py311
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
@@ -157,6 +199,12 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: --release --out dist --find-interpreter
           sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Build abi3 wheel (fallback for Pythons without a version-specific wheel, e.g. 3.16)
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist --features pyo3/abi3-py311
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
@@ -182,7 +230,7 @@ jobs:
     name: Release
     runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
-    needs: [stubs, linux, musllinux, windows, macos, sdist]
+    needs: [stubs, abi3, linux, musllinux, windows, macos, sdist]
     permissions:
       # Use to sign the release artifacts
       id-token: write
