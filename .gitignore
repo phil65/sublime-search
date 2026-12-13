@@ -73,3 +73,7 @@ docs/_build/
 
 /Cargo.lock
 /uv.lock
+
+# Docs build (zensical)
+/site/
+/.cache/

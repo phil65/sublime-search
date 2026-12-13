@@ -7,6 +7,10 @@ provides Sublime Text style fuzzy matching, a multi-strategy fuzzy search-and-re
 for LLM code-editing tools, a locationless unified-diff parser/applier, and a streaming
 matcher that locates text while it is still arriving. Not copier-managed.
 
+The docs site (`docs/`, `zensical.toml`, published by `docs.yml` to <https://phil65.github.io/sublime-search/>)
+includes sections of the README (`<!-- --8<-- [start:name] -->` markers): edit the text there.
+Preview with `uvx zensical serve`. Links between README sections use the site's URL.
+
 ## Architecture
 
 ```
@@ -95,4 +99,3 @@ sublime-search` or let conftest run `maturin develop`).
   (`--find-interpreter` only finds installed ones); update them when adding a Python version.
 - `Cargo.lock` is tracked even though `.gitignore` lists it; `uv.lock` is untracked.
 - PyO3 `extension-module` is enabled both in `Cargo.toml` and `[tool.maturin] features`.
-- No docs site; the README is the documentation.

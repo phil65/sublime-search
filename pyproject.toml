@@ -41,7 +41,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
-Documentation = "https://github.com/phil65/sublime-search#readme"
+Documentation = "https://phil65.github.io/sublime-search/"
 Homepage = "https://github.com/phil65/sublime-search"
 Issues = "https://github.com/phil65/sublime-search/issues"
 Source = "https://github.com/phil65/sublime-search"

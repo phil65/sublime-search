@@ -1,0 +1,81 @@
+# Docs site: `uvx zensical serve` previews it, .github/workflows/docs.yml publishes it.
+# Pages include sections of README.md (`--8<-- "README.md:name"`), so the text exists once.
+[project]
+site_name = "sublime-search"
+site_description = "Fuzzy matching, fuzzy search-and-replace and diffs without line numbers for Python (Rust core)"
+site_url = "https://phil65.github.io/sublime-search/"
+site_author = "Philipp Temminghoff"
+copyright = "Copyright &copy; Philipp Temminghoff"
+repo_url = "https://github.com/phil65/sublime-search"
+repo_name = "phil65/sublime-search"
+edit_uri = "edit/main/docs/"
+nav = [
+  { "Overview" = "index.md" },
+  { "Guide" = [
+    { "Fuzzy matching" = "matching.md" },
+    { "Replacing text" = "replacing.md" },
+    { "Applying diffs" = "diffs.md" },
+    { "Streaming matcher" = "streaming.md" },
+  ] },
+  { "API reference" = "api.md" },
+]
+
+[project.theme]
+language = "en"
+icon.logo = "lucide/text-search"
+icon.repo = "fontawesome/brands/github"
+features = [
+  "content.action.edit",
+  "content.code.annotate",
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.instant",
+  "navigation.sections",
+  "navigation.top",
+  "navigation.tracking",
+  "search.highlight",
+  "toc.follow",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+tables = {}
+toc.permalink = true
+pymdownx.betterem = {}
+pymdownx.details = {}
+pymdownx.emoji.emoji_generator = "zensical.extensions.emoji.to_svg"
+pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.snippets.base_path = ["."]
+pymdownx.snippets.check_paths = true
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true

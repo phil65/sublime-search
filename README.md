@@ -6,6 +6,10 @@
 
 Fast fuzzy matching and fuzzy text editing for Python, implemented in Rust (PyO3).
 
+Documentation: <https://phil65.github.io/sublime-search/>
+
+<!-- --8<-- [start:intro] -->
+
 - Sublime Text style fuzzy matching with scoring (`fuzzy_match`, `get_best_matches`)
 - Robust search-and-replace with eight fallback strategies, built for LLM code-editing
   tools where the "old text" rarely matches exactly (`replace_content`)
@@ -13,6 +17,8 @@ Fast fuzzy matching and fuzzy text editing for Python, implemented in Rust (PyO3
 - A streaming matcher that locates text in a file while it is still arriving
   (`StreamingFuzzyMatcher`)
 - Typed (`py.typed` + stubs), prebuilt wheels for CPython 3.11+ (including free-threaded builds)
+
+<!-- --8<-- [end:intro] -->
 
 ## Installation
 
@@ -24,6 +30,8 @@ uv add sublime-search
 ## Usage
 
 ### Basic Fuzzy Matching
+
+<!-- --8<-- [start:fuzzy] -->
 
 ```python
 import sublime_search
@@ -42,7 +50,11 @@ if sublime_search.fuzzy_match_simple("abc", "aXbXc"):
     print("Pattern found!")
 ```
 
+<!-- --8<-- [end:fuzzy] -->
+
 ### Content Replacement
+
+<!-- --8<-- [start:replace] -->
 
 Sophisticated text replacement with multiple fallback strategies for finding and
 replacing text. Useful for code editing tools where exact matches may fail due to
@@ -113,7 +125,11 @@ else:
     print(result.locations)     # Line numbers for multiple matches
 ```
 
+<!-- --8<-- [end:replace] -->
+
 ### Locationless Diffs
+
+<!-- --8<-- [start:diffs] -->
 
 Apply diffs without line numbers (the format LLMs tend to produce). Each hunk's
 context and removed lines are located with the same fallback strategies as
@@ -145,7 +161,11 @@ if the input contains no hunks. `apply_diff_hunks_with_hint(content, diff, line_
 disambiguates repeated context, and `try_apply_diff_hunks(...)` never raises (it returns
 `None` if no hunks were found, otherwise an `ApplyDiffResult` that may report failures).
 
+<!-- --8<-- [end:diffs] -->
+
 ### Streaming Fuzzy Matcher
+
+<!-- --8<-- [start:streaming] -->
 
 For real-time matching scenarios like code editing where text arrives in chunks
 (e.g., from an LLM streaming response):
@@ -195,9 +215,13 @@ matcher.query_lines   # Accumulated query lines
 matcher.source_lines  # Source text split into lines
 ```
 
+<!-- --8<-- [end:streaming] -->
+
 ## API Reference
 
 ### Functions
+
+<!-- --8<-- [start:functions] -->
 
 | Function | Description |
 |----------|-------------|
@@ -212,7 +236,11 @@ matcher.source_lines  # Source text split into lines
 | `apply_diff_hunks_with_hint(content, diff_text, line_hint=None)` | Same, preferring matches near `line_hint` |
 | `try_apply_diff_hunks(content, diff_text, replace_all=False, line_hint=None)` | Non-raising version, returns `ApplyDiffResult` or `None` |
 
+<!-- --8<-- [end:functions] -->
+
 ### Classes
+
+<!-- --8<-- [start:classes] -->
 
 | Class | Description |
 |-------|-------------|
@@ -225,6 +253,8 @@ matcher.source_lines  # Source text split into lines
 | `HunkResult` | Per-hunk outcome (success, strategy, error, start_line, end_line) |
 | `ApplyDiffResult` | Overall outcome (content, applied_count, total_count, hunk_results, all_applied) |
 | `RetryableError` | Exception for recoverable matching failures |
+
+<!-- --8<-- [end:classes] -->
 
 ## Performance
 
