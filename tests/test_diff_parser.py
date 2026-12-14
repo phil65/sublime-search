@@ -57,6 +57,76 @@ class TestParseLocationlessDiff:
         assert hunks[0].old_text == "context\nold"
         assert hunks[0].new_text == "context\nnew"
 
+    @pytest.mark.parametrize(
+        ("diff", "old", "new"),
+        [
+            # SQL / Lua comments: `-` + `-- text`
+            (" a\n--- old\n+-- new\n b", "a\n-- old\nb", "a\n-- new\nb"),
+            ("--- old\n+-- new", "-- old", "-- new"),
+            (" a\n--- old\n@@ ... @@", "a\n-- old", "a"),
+            (" a\n--- a/b ratio\n b", "a\n-- a/b ratio\nb", "a\nb"),
+            # the first line of a hunk
+            (
+                "--- a/f\n+++ b/f\n@@ -1 +1 @@\n--- a/b ratio\n+-- c\n b",
+                "-- a/b ratio\nb",
+                "-- c\nb",
+            ),
+            ("--- a/f\n+++ b/f\n@@ -1 +0,0 @@\n--- old\n@@ -9 +8 @@", "-- old", ""),
+            # both, and an empty comment
+            (" a\n--- i;\n+++ i;\n b", "a\n-- i;\nb", "a\n++ i;\nb"),
+            (" a\n---\n--- Name\n---\n b", "a\n--\n-- Name\n--\nb", "a\nb"),
+            # C: `+` + `++ i;`
+            (" a\n-i++;\n+++ i;\n b", "a\ni++;\nb", "a\n++ i;\nb"),
+            ("-i--;\n+--i;\n b", "i--;\nb", "--i;\nb"),
+            ("---i;\n+i--;\n b", "--i;\nb", "i--;\nb"),
+            # Markdown / YAML / TOML rulers: `-` + `---`, `+` + `+++`
+            (" a\n----\n+***\n b", "a\n---\nb", "a\n***\nb"),
+            (" a\n++++\n b", "a\nb", "a\n+++\nb"),
+        ],
+    )
+    def test_parse_changed_lines_that_look_like_headers(
+        self, diff: str, old: str, new: str
+    ) -> None:
+        """Every line starting with `---` or `+++` was dropped as a file header."""
+        (hunk,) = parse_locationless_diff(diff)
+        assert (hunk.old_text, hunk.new_text) == (old, new)
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            "--- a/f.sql\n+++ b/f.sql\n",
+            "--- f.sql\t2026-01-01\n+++ f.sql\t2026-01-02\n@@ -1 +1 @@\n",
+            "--- /dev/null\n+++ b/f.sql\n@@ -0,0 +1 @@\n",
+            "--- f.sql\n@@ ... @@\n",
+            "+++ f.sql\n@@ ... @@\n",
+            "--- a/f.sql\n",
+            "+++ b/f.sql\n",
+            "---\n",
+            "---\n--- a/f.sql\n",
+            "--- a/empty\n+++ b/empty\n--- a/f.sql\n@@ -1 +1 @@\n",
+            "+++\n",
+        ],
+    )
+    def test_parse_still_skips_file_headers(self, header: str) -> None:
+        (hunk,) = parse_locationless_diff(f"{header} a\n--- old\n+-- new")
+        assert (hunk.old_text, hunk.new_text) == ("a\n-- old", "a\n-- new")
+
+    @pytest.mark.parametrize(
+        "between",
+        [
+            "@@ -8,2 +8,2 @@\n",
+            "--- a/g.py\n+++ b/g.py\n",
+            "--- g.py\n+++ g.py\n",
+            "--- g\t2026-01-01\n+++ h\t2026-01-02\n@@ -8,2 +8,2 @@\n",
+            "diff --git a/g.py b/g.py\nindex 1..2\n--- a/g.py\n+++ b/g.py\n@@ -8 +8 @@\n",
+        ],
+    )
+    def test_parse_headers_end_a_hunk(self, between: str) -> None:
+        """The hunks of an ordinary unified diff were merged into one."""
+        diff = f"@@ -1,2 +1,2 @@\n a\n-b\n+c\n{between} x\n-y\n+z\n---\n"
+        hunks = parse_locationless_diff(diff)
+        assert [(h.old_text, h.new_text) for h in hunks] == [("a\nb", "a\nc"), ("x\ny", "x\nz")]
+
     def test_parse_pure_addition(self) -> None:
         diff = " context\n+new line\n context2"
         hunks = parse_locationless_diff(diff)

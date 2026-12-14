@@ -15,6 +15,8 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use crate::diff_parser::file_headers;
+
 /// Result of a successful replacement operation.
 #[derive(Debug, Clone)]
 pub struct ReplaceResult {
@@ -961,15 +963,12 @@ fn ascii_indent(line: &str) -> usize {
 pub fn trim_diff(diff_text: &str) -> String {
     let lines: Vec<&str> = diff_text.lines().collect();
 
-    // Find content lines (those starting with +, -, or space, but not --- or +++)
-    let content_lines: Vec<&str> = lines
-        .iter()
-        .filter(|line| {
-            (line.starts_with('+') || line.starts_with('-') || line.starts_with(' '))
-                && !line.starts_with("---")
-                && !line.starts_with("+++")
-        })
-        .copied()
+    // Content lines start with +, -, or space, and are not a `---` / `+++` file header
+    let headers = file_headers(&lines);
+    let is_content = |i: usize| lines[i].starts_with(['+', '-', ' ']) && !headers[i];
+    let content_lines: Vec<&str> = (0..lines.len())
+        .filter(|&i| is_content(i))
+        .map(|i| lines[i])
         .collect();
 
     if content_lines.is_empty() {
@@ -992,11 +991,9 @@ pub fn trim_diff(diff_text: &str) -> String {
     // Trim indentation from each line
     let trimmed_lines: Vec<String> = lines
         .iter()
-        .map(|line| {
-            if (line.starts_with('+') || line.starts_with('-') || line.starts_with(' '))
-                && !line.starts_with("---")
-                && !line.starts_with("+++")
-            {
+        .enumerate()
+        .map(|(i, line)| {
+            if is_content(i) {
                 let prefix = &line[..1];
                 let content = &line[1..];
                 if content.len() >= min_indent {
@@ -1695,6 +1692,13 @@ def other_function():
 
         assert!(trimmed.contains("--- a/file.py"));
         assert!(trimmed.contains("+++ b/file.py"));
+    }
+
+    #[test]
+    fn test_trim_diff_counts_changed_lines_that_look_like_headers() {
+        // `-- x` is not indented, so nothing can be cut from the other lines
+        let diff = "     a\n--- x\n+    b";
+        assert_eq!(trim_diff(diff), diff);
     }
 
     #[test]

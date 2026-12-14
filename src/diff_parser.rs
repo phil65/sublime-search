@@ -64,6 +64,67 @@ static DIFF_TAG_REGEX: LazyLock<Regex> =
 static CODE_BLOCK_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)```diff\n?(.*?)```").unwrap());
 
+/// For each line, whether it is a `--- old-file` / `+++ new-file` header or a bare `---` / `+++`
+/// between two diffs.
+///
+/// A removed line whose text starts with `--` (an SQL or Lua comment, `--i;`, a Markdown ruler)
+/// and an added one starting with `++` look much the same, so it depends on the lines around:
+/// outside of a hunk, a header is one of a pair, is followed by an `@@` line, or names a file the
+/// way git does. Inside a hunk, only a pair that names files starts the next file, and a bare
+/// `---` counts as a separator only before an empty line, other text or the end.
+pub(crate) fn file_headers(lines: &[&str]) -> Vec<bool> {
+    let mut headers = vec![false; lines.len()];
+    let mut in_hunk = false;
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 && headers[i - 1] && line.starts_with("+++ ") && lines[i - 1].starts_with("--- ") {
+            headers[i] = true; // the second one of a pair
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if !line.starts_with(['+', '-', ' ']) {
+            in_hunk = false;
+            continue;
+        }
+        let next = lines.get(i + 1).copied().unwrap_or_default();
+        headers[i] = if matches!(line.trim_end(), "---" | "+++") {
+            !in_hunk || line.starts_with('-') && !next.starts_with(['+', '-', ' ', '@'])
+        } else if let Some(old) = line.strip_prefix("--- ") {
+            match next.strip_prefix("+++ ") {
+                Some(new) => {
+                    let after = lines.get(i + 2).copied().unwrap_or_default();
+                    !in_hunk || after.starts_with("@@") || names_files(old, new)
+                }
+                None => !in_hunk && (old.starts_with("a/") || next.starts_with("@@")),
+            }
+        } else if let Some(new) = line.strip_prefix("+++ ") {
+            !in_hunk && (new.starts_with("b/") || next.starts_with("@@"))
+        } else {
+            false
+        };
+        in_hunk = !headers[i];
+    }
+    headers
+}
+
+/// Whether the texts of a `---` and a `+++` line are the two names of a changed file.
+fn names_files(old: &str, new: &str) -> bool {
+    // a timestamp can follow after a tab
+    let name = |text: &str| {
+        text.split('\t')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let (old, new) = (name(old), name(new));
+    let git = |name: &str, side: &str| name.starts_with(side) || name == "/dev/null";
+    git(&old, "a/") && git(&new, "b/")
+        || old == new && old.contains(['.', '/']) && !old.contains(char::is_whitespace)
+}
+
 /// Parse a locationless unified diff into old/new text pairs.
 ///
 /// Handles diff format without line numbers - the location is inferred
@@ -79,6 +140,7 @@ static CODE_BLOCK_REGEX: LazyLock<Regex> =
 ///
 /// Multiple hunks are separated by:
 /// - Blank lines (empty line not starting with space)
+/// - `@@` lines and file headers
 /// - Non-diff content lines
 ///
 /// # Arguments
@@ -108,14 +170,19 @@ pub fn parse_locationless_diff(diff_text: &str) -> Vec<DiffHunk> {
 
     let mut current_hunk_lines: Vec<&str> = Vec::new();
 
-    for line in diff_text.lines() {
-        // Skip standard diff headers
-        if line.starts_with("---")
-            || line.starts_with("+++")
+    let lines: Vec<&str> = diff_text.lines().collect();
+    let headers = file_headers(&lines);
+    for (i, &line) in lines.iter().enumerate() {
+        // Headers are no content; they end the hunk before them
+        if headers[i]
             || line.starts_with("@@")
             || line.starts_with("diff --git")
             || line.starts_with("index ")
         {
+            if let Some(hunk) = parse_single_hunk(&current_hunk_lines) {
+                hunks.push(hunk);
+            }
+            current_hunk_lines.clear();
             continue;
         }
 
