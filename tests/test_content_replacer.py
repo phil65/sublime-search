@@ -322,6 +322,44 @@ class TestBlankOldString:
         assert _replace("a\n\n\nb\n", "\n\n\n", "\n") == "a\nb\n"
 
 
+class TestLineBreaks:
+    """Matches that a fuzzy strategy found without the line breaks around them."""
+
+    @pytest.mark.parametrize(
+        ("old", "new", "expected"),
+        [
+            # the line break of old_string stayed as well
+            ("if a:\n  b()\n", "if a:\n    d()\n", "if a:\n    d()\nc()\n"),
+            ("if a:\n  b()\n", "", "c()\n"),
+            ("if a:\n  b()\n\n", "x\n\n", "x\n\nc()\n"),
+            # without one in new_string it is needed
+            ("if a:\n  b()\n", "x", "x\nc()\n"),
+            ("if a:\n  b()", "x", "x\nc()\n"),
+            ("if a:\n  b()", "x\n", "x\n\nc()\n"),
+        ],
+    )
+    def test_line_break_at_the_end(self, old: str, new: str, expected: str) -> None:
+        assert _replace("if a:\n    b()\nc()\n", old, new) == expected
+
+    def test_blank_line_at_the_start(self) -> None:
+        content = "a\n    foo()\nb\n"
+        assert _replace(content, "\nfoo()\n", "\n    bar()\n") == "a\n    bar()\nb\n"
+        assert _replace(content, "\nfoo()\n", "") == "a\nb\n"
+
+    def test_whole_content(self) -> None:
+        assert _replace("f( a )\n", "f(a)", "g") == "g\n"
+
+    def test_cut_off_whitespace_means_a_whole_line(self) -> None:
+        """`x = 5` was replaced in the middle of the line."""
+        assert _replace("index = 5\n", "  x = 5\n", "  x = 6\n") == []
+        assert _replace("x = 50\n", "\nx = 5\n", "\nx = 6\n") == []
+
+    def test_end_line(self) -> None:
+        for old in ("b\nc\n", " b\n c\n", "b\nc"):
+            result = replace_content("a\nb\nc\nd\n", old, "x\n")
+            assert (result.start_line, result.end_line) == (2, 3)
+
+
 class TestTryReplaceContent:
     """Tests for try_replace_content function."""
 

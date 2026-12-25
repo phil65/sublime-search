@@ -169,6 +169,164 @@ class TestParseLocationlessDiff:
         assert "new=" in repr_str
 
 
+class TestBlocks:
+    """The diff in <diff> tags or ```diff fences."""
+
+    def test_code_fence_in_the_diff(self) -> None:
+        """The diff ended at the first three backticks."""
+        added = "\n```python\nrun()\n```\n\nMore text"
+        diff = "\n".join([" Intro", *(f"+{line}" for line in added.split("\n"))])
+        for text in (diff, f"```diff\n{diff}\n```", f"<diff>\n{diff}\n</diff>"):
+            result = apply_diff_hunks("# Doc\n\nIntro\n\nEnd\n", text)
+            assert result.content == f"# Doc\n\nIntro\n{added}\n\nEnd\n"
+
+    def test_diff_of_a_file_with_diffs(self) -> None:
+        content = "```diff\n-x\n+y\n```\n<diff>\n</diff>\nend"
+        diff = " ```diff\n--x\n+-z\n +y\n ```\n <diff>\n </diff>\n-end\n+END"
+        expected = "```diff\n-z\n+y\n```\n<diff>\n</diff>\nEND"
+        for text in (diff, f"```diff\n{diff}\n```", f"<diff>\n{diff}\n</diff>"):
+            assert apply_diff_hunks(content, text).content == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "First:\n```diff\n-a\n+A\n```\nThen:\n```diff\n-c\n+C\n```\nDone.",
+            "<diff>\n-a\n+A\n</diff>\n<diff>\n-c\n+C\n</diff>",
+            "<diff>\n-a\n+A\n</diff><diff>\n-c\n+C\n</diff>",
+            "  <diff>\n-a\n+A\n</diff>\n\n  <diff>\n-c\n+C\n  </diff>\n",
+            "<diff>\n```diff\n-a\n+A\n```\n</diff>\n<diff>\n```diff\n-c\n+C\n```\n</diff>",
+            "```diff file.py\r\n-a\r\n+A\r\n```\r\n```diff\r\n-c\r\n+C\r\n```\r\n",
+        ],
+    )
+    def test_several_blocks(self, text: str) -> None:
+        """Only the first one was applied, and all_applied was True."""
+        result = apply_diff_hunks("a\nb\nc\n", text)
+        assert (result.applied_count, result.total_count) == (2, 2)
+        assert result.content == "A\nb\nC\n"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "```diff\n-a\n+b```",
+            "<diff>-a\n+b</diff>\n",
+            "<diff>\n-a\n+b\n  </diff>",
+            "\n  ```diff\n-a\n+b\n  ```\n",
+            "```diff\n-a\n+b",
+        ],
+    )
+    def test_sloppy_markers(self, text: str) -> None:
+        (hunk,) = parse_locationless_diff(text)
+        assert (hunk.old_text, hunk.new_text) == ("a", "b")
+
+
+class TestWholeLines:
+    """A hunk consists of whole lines."""
+
+    @pytest.mark.parametrize(
+        ("content", "diff"),
+        [
+            ("import os.path\n", "-import os\n+import sys"),
+            ("def f():\n    return total_price\n", " def f():\n-    return total\n+    return 0"),
+            ("a = max = 1\nb\n", "-max = 1\n b"),
+            # a blank line that isn't there
+            ("a\nb\nc\n", " a\n-b\n "),
+            ("a\nb\nc", " c\n+d\n "),
+        ],
+    )
+    def test_other_text_in_the_line(self, content: str, diff: str) -> None:
+        """The hunk was applied to an unrelated line."""
+        with pytest.raises(RetryableError):
+            apply_diff_hunks(content, diff)
+
+    def test_longer_line_is_no_second_match(self) -> None:
+        diff = "-t = 3\n+t = 5"
+        assert apply_diff_hunks("t = 3\nt = 30\n", diff).content == "t = 5\nt = 30\n"
+        result = apply_diff_hunks("t = 3\nmax_t = 3\nt = 30\nt = 3\n", diff, replace_all=True)
+        assert result.content == "t = 5\nmax_t = 3\nt = 30\nt = 5\n"
+
+    def test_blank_lines_at_the_end_have_to_match(self) -> None:
+        diff = " a\n-b\n+B\n "
+        assert apply_diff_hunks("a\nb\nc\n\na\nb\n\nc\n", diff).hunk_results[0].start_line == 5
+        # an editor shows an empty line after the last line break
+        assert apply_diff_hunks("a\nb\n", diff).content == "a\nB\n"
+
+    def test_indentation_is_kept(self) -> None:
+        content = "if a:\n    x = 1  \n    y = 2\n"
+        result = apply_diff_hunks(content, "-x = 1\n+x = 2")
+        assert result.content == "if a:\n    x = 2  \n    y = 2\n"
+
+    def test_ambiguous_context_with_other_indentation(self) -> None:
+        """The first match was edited."""
+        content = "def a():\n    log()\n    run()\n\nif b:\n    def a():\n        log()\n        run()\n"
+        diff = " log()\n-run()\n+stop()"
+        with pytest.raises(RetryableError):
+            apply_diff_hunks(content, diff)
+        assert apply_diff_hunks_with_hint(content, diff, 8).hunk_results[0].start_line == 7
+
+
+class TestRemovedLines:
+    """Removed lines go with their line break."""
+
+    @pytest.mark.parametrize(
+        ("content", "diff", "expected"),
+        [
+            ("a\nb\nc\n", "-b", "a\nc\n"),
+            ("a\nb\nc\n", "@@ -2 +1,0 @@\n-b", "a\nc\n"),
+            ("a\nb\nc\nd\n", "-b\n-c", "a\nd\n"),
+            ("a\nb\n\nc\n", "-b\n-", "a\nc\n"),
+            ("a\r\nb\r\nc\r\n", "-b", "a\r\nc\r\n"),
+            ("if a:\n    b\n    c\n", "-b", "if a:\n    c\n"),
+            ("if a:\n    b\n    c\n    d\n", "-  b\n-  c", "if a:\n    d\n"),
+            # the lines before the last one keep their line breaks
+            ("a\nb", "-b", "a\n"),
+            ("a\nb", " a\n-b", "a\n"),
+            ("a\n\nb", " a\n \n-b", "a\n\n"),
+            ("a", "-a", ""),
+            # replaced by an empty line
+            ("a\nb\nc\n", "-b\n+", "a\n\nc\n"),
+        ],
+    )
+    def test_removed_lines(self, content: str, diff: str, expected: str) -> None:
+        result = apply_diff_hunks(content, diff)
+        assert result.content == expected
+
+    def test_replace_all(self) -> None:
+        assert apply_diff_hunks("a\nx\n  x\nb\nx", "-x", replace_all=True).content == "a\nb\n"
+
+    def test_line_numbers(self) -> None:
+        for diff in ("-b\n-c", " b\n-c", " b\n-c\n+d", "-b\n c"):
+            (hunk,) = apply_diff_hunks("a\nb\nc\nd\n", diff).hunk_results
+            assert (hunk.start_line, hunk.end_line) == (2, 3)
+
+
+class TestNoNewlineMarker:
+    """`\\ No newline at end of file` follows the line it is about."""
+
+    def test_last_line_is_replaced(self) -> None:
+        """The marker ended the hunk: the line was removed, but the new one was not added."""
+        marker = "\\ No newline at end of file\n"
+        diff = f"@@ -1,2 +1,2 @@\n a = 1\n-b = 2\n{marker}+b = 3\n{marker}"
+        result = apply_diff_hunks("a = 1\nb = 2", diff)
+        assert (result.applied_count, result.total_count) == (1, 1)
+        assert result.content == "a = 1\nb = 3"
+
+    def test_removed_line_that_looks_like_a_header(self) -> None:
+        diff = " a\n---\n\\ No newline at end of file\n+b\n"
+        assert apply_diff_hunks("a\n--", diff).content == "a\nb"
+
+    @pytest.mark.parametrize(
+        "diff",
+        [
+            " a\n-b\n\\ No newline at end of file\n+b\n",
+            " a\n-b\n+b\n\\ No newline at end of file\n",
+        ],
+    )
+    def test_only_the_line_break_changes(self, diff: str) -> None:
+        """The line was deleted. Changing only the final line break is not supported."""
+        with pytest.raises(RetryableError):
+            apply_diff_hunks("a\nb", diff)
+
+
 class TestApplyDiffHunks:
     """Tests for apply_diff_hunks function."""
 

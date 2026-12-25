@@ -4,8 +4,9 @@
 // line numbers (locationless diffs) and apply them to content using
 // fuzzy matching strategies.
 
-use crate::content_replacer::{replace_content, ReplaceError};
+use crate::content_replacer::{replace_hunk, ReplaceError};
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// A single diff hunk representing one edit operation.
@@ -59,10 +60,16 @@ pub enum ApplyDiffError {
 }
 
 // Compiled regex patterns for diff extraction
-static DIFF_TAG_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<diff>(.*?)</diff>").unwrap());
-static CODE_BLOCK_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)```diff\n?(.*?)```").unwrap());
+//
+// The markers have a line of their own: the lines of a diff start with a space, `+` or `-`, also if
+// their text is a code fence. Only at the very end of the input may the closing one be indented or
+// follow the last line directly.
+static DIFF_TAG_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ms)^[ \t]*<diff>(.*?)(?:^</diff>\s*$|(?:^[ \t]+)?</diff>\s*\z)").unwrap()
+});
+static CODE_BLOCK_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ms)(?:\A\s*|^)```diff[^\n]*\n(.*?)(?:^```\s*$|(?:^[ \t]+)?```\s*\z)").unwrap()
+});
 
 /// For each line, whether it is a `--- old-file` / `+++ new-file` header or a bare `---` / `+++`
 /// between two diffs.
@@ -151,26 +158,20 @@ fn names_files(old: &str, new: &str) -> bool {
 pub fn parse_locationless_diff(diff_text: &str) -> Vec<DiffHunk> {
     let mut hunks = Vec::new();
 
-    // Extract content between <diff> tags if present
-    let diff_text = if let Some(caps) = DIFF_TAG_REGEX.captures(diff_text) {
-        caps.get(1).map_or(diff_text, |m| m.as_str())
-    } else {
-        diff_text
-    };
-
-    // Also handle ```diff ... ``` code blocks
-    let diff_text = if let Some(caps) = CODE_BLOCK_REGEX.captures(diff_text) {
-        caps.get(1).map_or(diff_text, |m| m.as_str())
-    } else {
-        diff_text
-    };
+    // Extract content between <diff> tags if present, and also handle ```diff ... ``` code blocks
+    let diff_text = join_blocks(&DIFF_TAG_REGEX, diff_text);
+    let diff_text = join_blocks(&CODE_BLOCK_REGEX, &diff_text);
 
     // Strip only leading/trailing newlines, not spaces (which are meaningful in diffs)
     let diff_text = diff_text.trim_matches(|c| c == '\n' || c == '\r');
 
     let mut current_hunk_lines: Vec<&str> = Vec::new();
 
-    let lines: Vec<&str> = diff_text.lines().collect();
+    // `\ No newline at end of file` follows the line it is about, also in the middle of a hunk
+    let lines: Vec<&str> = diff_text
+        .lines()
+        .filter(|line| !line.starts_with("\\ "))
+        .collect();
     let headers = file_headers(&lines);
     for (i, &line) in lines.iter().enumerate() {
         // Headers are no content; they end the hunk before them
@@ -225,6 +226,20 @@ pub fn parse_locationless_diff(diff_text: &str) -> Vec<DiffHunk> {
     hunks
 }
 
+/// The contents of all blocks that `regex` finds, as separate hunks, or `text` if there are none.
+fn join_blocks<'a>(regex: &Regex, text: &'a str) -> Cow<'a, str> {
+    let blocks: Vec<&str> = regex
+        .captures_iter(text)
+        .filter_map(|caps| caps.get(1))
+        .map(|block| block.as_str())
+        .collect();
+    if blocks.is_empty() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(blocks.join("\n\n"))
+    }
+}
+
 /// Parse a single diff hunk into old/new text.
 ///
 /// # Arguments
@@ -273,7 +288,7 @@ fn parse_single_hunk(lines: &[&str]) -> Option<DiffHunk> {
 /// Apply locationless diff edits to content.
 ///
 /// Parses diff format and applies each hunk using content matching
-/// via the multi-strategy replace_content function.
+/// via the strategies of replace_content.
 ///
 /// # Arguments
 /// * `content` - The original file content
@@ -312,14 +327,8 @@ pub fn apply_diff_hunks(
             continue;
         }
 
-        // Try to apply this hunk using replace_content
-        match replace_content(
-            &current_content,
-            &hunk.old_text,
-            &hunk.new_text,
-            replace_all,
-            None,
-        ) {
+        // Try to apply this hunk using the strategies of replace_content
+        match replace_hunk(&current_content, hunk, replace_all, None) {
             Ok(result) => {
                 current_content = result.content;
                 applied_count += 1;
@@ -421,14 +430,8 @@ pub fn apply_diff_hunks_with_hint(
             continue;
         }
 
-        // Try to apply this hunk using replace_content with line hint
-        match replace_content(
-            &current_content,
-            &hunk.old_text,
-            &hunk.new_text,
-            false,
-            line_hint,
-        ) {
+        // Try to apply this hunk using the strategies of replace_content with line hint
+        match replace_hunk(&current_content, hunk, false, line_hint) {
             Ok(result) => {
                 current_content = result.content;
                 applied_count += 1;
