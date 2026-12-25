@@ -45,6 +45,14 @@ fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+/// Lowercase form for comparing characters. `ς`, the σ at the end of a word, counts as `σ`.
+fn fold_case(c: char) -> char {
+    match c.to_lowercase().next().unwrap_or(c) {
+        'ς' => 'σ',
+        lower => lower,
+    }
+}
+
 /// A line number (1-based). Any integer will do, as models make them up: one outside of the file
 /// means its first or last line.
 #[derive(Clone, Copy)]
@@ -121,14 +129,16 @@ fn fuzzy_match(
         };
 
         // Improve Unicode handling with better lowercase/uppercase conversion
-        let p_lower = p_char.map(|c| c.to_lowercase().next().unwrap_or(c));
+        let p_lower = p_char.map(fold_case);
 
         let s_lower = s_char.to_lowercase().next().unwrap_or(s_char);
 
         let s_upper = s_char.to_uppercase().next().unwrap_or(s_char);
 
-        let next_match = p_char.is_some() && p_lower == Some(s_lower);
-        let rematch = best_letter.is_some() && best_lower == Some(s_lower);
+        let s_folded = fold_case(s_char);
+
+        let next_match = p_char.is_some() && p_lower == Some(s_folded);
+        let rematch = best_letter.is_some() && best_lower == Some(s_folded);
 
         let advanced = next_match && best_letter.is_some();
         let p_repeat = best_letter.is_some() && p_char.is_some() && best_lower == p_lower;
@@ -177,7 +187,7 @@ fn fuzzy_match(
                     score += unmatched_penalty;
                 }
                 best_letter = Some(s_char);
-                best_lower = Some(s_lower);
+                best_lower = Some(s_folded);
                 best_letter_idx = Some(s_idx);
                 best_letter_score = new_score;
             }
@@ -249,27 +259,14 @@ fn fuzzy_match_simple(pattern: &str, instring: &str, case_sensitive: bool) -> bo
         return false;
     }
 
-    let (pattern, instring) = if case_sensitive {
-        (pattern.to_string(), instring.to_string())
-    } else {
-        (pattern.to_lowercase(), instring.to_lowercase())
-    };
-
-    let mut p_idx = 0;
-    let mut s_idx = 0;
-    let p_chars: Vec<char> = pattern.chars().collect();
-    let s_chars: Vec<char> = instring.chars().collect();
-    let p_len = p_chars.len();
-    let s_len = s_chars.len();
-
-    while p_idx < p_len && s_idx < s_len {
-        if p_chars[p_idx] == s_chars[s_idx] {
-            p_idx += 1;
-        }
-        s_idx += 1;
-    }
-
-    p_idx == p_len
+    // Each character for itself, as in fuzzy_match: the lowercase form of a whole string depends on
+    // the word that a character is in
+    let fold = |c| if case_sensitive { c } else { fold_case(c) };
+    let mut rest = instring.chars().map(fold);
+    pattern
+        .chars()
+        .map(fold)
+        .all(|c| rest.any(|other| other == c))
 }
 
 /// Python wrapper for a match range.
