@@ -15,8 +15,8 @@ space, or any other text, ends a hunk.
   whose own text starts with `--`, such as an SQL comment, is not taken for a header.
 - `\ No newline at end of file` is skipped: a diff can't add or remove the line break at the end of the file.
 - If there are several `<diff>` elements or diff code fences, all of them are used, and the text around them is
-  ignored. The opening and closing tag or fence each need a line of their own; a code fence in the diff itself is no
-  problem, as its lines start with a space, `+` or `-`.
+  ignored. The opening tag or fence needs a line of its own. The closing one may also be indented or follow the last
+  line of the diff directly, but only where the diff ends: in all other lines of the diff, it is the text of the file.
 
 ## Partly applied diffs
 

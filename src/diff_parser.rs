@@ -59,16 +59,25 @@ pub enum ApplyDiffError {
     NoHunksApplied { message: String },
 }
 
-// Compiled regex patterns for diff extraction
-//
-// The markers have a line of their own: the lines of a diff start with a space, `+` or `-`, also if
-// their text is a code fence. Only at the very end of the input may the closing one be indented or
-// follow the last line directly.
-static DIFF_TAG_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?ms)^[ \t]*<diff>(.*?)(?:^</diff>\s*$|(?:^[ \t]+)?</diff>\s*\z)").unwrap()
+/// The text before a diff, and the one after it.
+struct Markers {
+    opening: Regex,
+    /// The opening marker at the start of any other line
+    next_opening: &'static str,
+    closing: &'static str,
+}
+
+// The opening marker has a line of its own: the lines of a diff start with a space, `+` or `-`, also
+// if their text is a code fence. For the closing one see `find_closing`.
+static DIFF_TAGS: LazyLock<Markers> = LazyLock::new(|| Markers {
+    opening: Regex::new(r"(?m)^[ \t]*<diff>").unwrap(),
+    next_opening: "\n<diff>",
+    closing: "</diff>",
 });
-static CODE_BLOCK_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?ms)(?:\A\s*|^)```diff[^\n]*\n(.*?)(?:^```\s*$|(?:^[ \t]+)?```\s*\z)").unwrap()
+static CODE_FENCES: LazyLock<Markers> = LazyLock::new(|| Markers {
+    opening: Regex::new(r"(?m)(?:\A\s*|^)```diff[^\n]*\n").unwrap(),
+    next_opening: "\n```diff",
+    closing: "```",
 });
 
 /// For each line, whether it is a `--- old-file` / `+++ new-file` header or a bare `---` / `+++`
@@ -159,8 +168,8 @@ pub fn parse_locationless_diff(diff_text: &str) -> Vec<DiffHunk> {
     let mut hunks = Vec::new();
 
     // Extract content between <diff> tags if present, and also handle ```diff ... ``` code blocks
-    let diff_text = join_blocks(&DIFF_TAG_REGEX, diff_text);
-    let diff_text = join_blocks(&CODE_BLOCK_REGEX, &diff_text);
+    let diff_text = join_blocks(&DIFF_TAGS, diff_text);
+    let diff_text = join_blocks(&CODE_FENCES, &diff_text);
 
     // Strip only leading/trailing newlines, not spaces (which are meaningful in diffs)
     let diff_text = diff_text.trim_matches(|c| c == '\n' || c == '\r');
@@ -226,18 +235,71 @@ pub fn parse_locationless_diff(diff_text: &str) -> Vec<DiffHunk> {
     hunks
 }
 
-/// The contents of all blocks that `regex` finds, as separate hunks, or `text` if there are none.
-fn join_blocks<'a>(regex: &Regex, text: &'a str) -> Cow<'a, str> {
-    let blocks: Vec<&str> = regex
-        .captures_iter(text)
-        .filter_map(|caps| caps.get(1))
-        .map(|block| block.as_str())
-        .collect();
+/// The contents of all blocks between `markers`, as separate hunks, or `text` if there are none.
+fn join_blocks<'a>(markers: &Markers, text: &'a str) -> Cow<'a, str> {
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut position = 0;
+    while let Some(opening) = markers.opening.find_at(text, position) {
+        position = opening.end();
+        let line_before = text[..opening.start()].lines().next_back();
+        if opening.as_str().starts_with([' ', '\t']) && line_before.is_some_and(is_diff_line) {
+            continue; // a context line
+        }
+
+        // A block without a closing marker ends where the next one starts
+        let rest = &text[position..];
+        let next = rest.find(markers.next_opening).map(|i| i + 1);
+        let block = &rest[..next.unwrap_or(rest.len())];
+        if let Some((end, after)) = find_closing(block, markers.closing) {
+            blocks.push(&block[..end]);
+            position += after;
+        } else if let Some(next) = next {
+            blocks.push(block);
+            position += next;
+        }
+    }
     if blocks.is_empty() {
         Cow::Borrowed(text)
     } else {
         Cow::Owned(blocks.join("\n\n"))
     }
+}
+
+/// Where the diff at the start of `text` ends, and where its closing marker ends.
+///
+/// The marker should have a line of its own. Models also indent it or put it at the end of the last
+/// diff line, but there it can be the text of the file as well: it only counts if the diff doesn't
+/// go on after it.
+fn find_closing(text: &str, marker: &str) -> Option<(usize, usize)> {
+    let mut found = None;
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let after = start + line.len();
+        let line = line.trim_end();
+        if line == marker {
+            return Some((start, after));
+        }
+        if let Some(before) = line.strip_suffix(marker) {
+            // Indented, it can be a context line, also before a blank line and another hunk. An
+            // added or removed line with nothing else is one of the file, such as a code fence.
+            let is_indented = before.trim().is_empty();
+            let is_next = |line: &&str| !is_indented || !line.trim().is_empty();
+            let next = text[after..].lines().find(is_next);
+            if !matches!(before, "+" | "-") && !next.is_some_and(is_diff_line) {
+                let end = start + if is_indented { 0 } else { before.len() };
+                found = Some((end, after));
+            }
+        } else if found.is_some() && !line.is_empty() && !is_diff_line(line) {
+            break; // the text after the diff
+        }
+        start = after;
+    }
+    found
+}
+
+/// Whether the line belongs to a hunk or starts one.
+fn is_diff_line(line: &str) -> bool {
+    line.starts_with(['+', '-', ' ', '\\']) || line.starts_with("@@")
 }
 
 /// Parse a single diff hunk into old/new text.

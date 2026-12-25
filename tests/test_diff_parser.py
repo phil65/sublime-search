@@ -125,7 +125,10 @@ class TestParseLocationlessDiff:
         """The hunks of an ordinary unified diff were merged into one."""
         diff = f"@@ -1,2 +1,2 @@\n a\n-b\n+c\n{between} x\n-y\n+z\n---\n"
         hunks = parse_locationless_diff(diff)
-        assert [(h.old_text, h.new_text) for h in hunks] == [("a\nb", "a\nc"), ("x\ny", "x\nz")]
+        assert [(h.old_text, h.new_text) for h in hunks] == [
+            ("a\nb", "a\nc"),
+            ("x\ny", "x\nz"),
+        ]
 
     def test_parse_pure_addition(self) -> None:
         diff = " context\n+new line\n context2"
@@ -212,11 +215,42 @@ class TestBlocks:
             "<diff>\n-a\n+b\n  </diff>",
             "\n  ```diff\n-a\n+b\n  ```\n",
             "```diff\n-a\n+b",
+            "```diff\n-a\n+b```\nDone.",
+            "<diff>\n-a\n+b</diff>\n\nThis renames it.",
+            "<diff>\r\n-a\r\n+b</diff>\r\n\r\n- a list\r\n",
+            "```diff\n-a\n+b```\nRun:\n```\nmake\n```\n",
+            "<diff>\n```diff\n-a\n+b```\n</diff>\nDone.",
+            "  <diff>\n-a\n+b\n  </diff>\nDone.",
+            "```diff\n-a\n+b\n  ```\n\nDone.",
         ],
     )
     def test_sloppy_markers(self, text: str) -> None:
-        (hunk,) = parse_locationless_diff(text)
+        (hunk,) = [h for h in parse_locationless_diff(text) if h.raw != "- a list"]
         assert (hunk.old_text, hunk.new_text) == ("a", "b")
+
+    @pytest.mark.parametrize("marker", ["```", "</diff>"])
+    def test_sloppy_markers_of_several_blocks(self, marker: str) -> None:
+        """The closing marker was written into the file."""
+        opening = "```diff" if marker == "```" else "<diff>"
+        text = f"{opening}\n-a\n+A{marker}\n\n{opening}\n-c\n+C{marker}\nDone."
+        assert apply_diff_hunks("a\nb\nc\n", text).content == "A\nb\nC\n"
+
+    @pytest.mark.parametrize("marker", ["```", "</diff>"])
+    @pytest.mark.parametrize("end", ["", "\nDone."])
+    def test_marker_in_the_file(self, marker: str, end: str) -> None:
+        """Such a line ends the diff only if nothing of it follows."""
+        opening = "```diff" if marker == "```" else "<diff>"
+        for content, diff, expected in [
+            (f"a{marker}\n", f"-a{marker}\n+b{marker}\n{marker}", f"b{marker}\n"),
+            (f"a{marker}\n", f"-a{marker}\n+b{marker}{marker}", f"b{marker}\n"),
+            (f"a\n{marker}\nb\n", f"-a\n+A\n {marker}\n-b\n+B", f"A\n{marker}\nB\n"),
+            (f"a\n{marker}\nb\n", f"-a\n+A\n {marker}\n\n-b\n+B", f"A\n{marker}\nB\n"),
+            ("a\n", f" a\n+{marker}x\n+{marker}", f"a\n{marker}x\n{marker}\n"),
+            ("a\n\nb\n", f"-a\n+A{marker}\n \n-b\n+B", f"A{marker}\n\nB\n"),
+            ("a\n", f"-a\n+x {marker} y\n{marker}", f"x {marker} y\n"),
+        ]:
+            result = apply_diff_hunks(content, f"{opening}\n{diff}{end}")
+            assert (result.content, result.all_applied) == (expected, True)
 
 
 class TestWholeLines:
@@ -226,7 +260,10 @@ class TestWholeLines:
         ("content", "diff"),
         [
             ("import os.path\n", "-import os\n+import sys"),
-            ("def f():\n    return total_price\n", " def f():\n-    return total\n+    return 0"),
+            (
+                "def f():\n    return total_price\n",
+                " def f():\n-    return total\n+    return 0",
+            ),
             ("a = max = 1\nb\n", "-max = 1\n b"),
             # a blank line that isn't there
             ("a\nb\nc\n", " a\n-b\n "),
@@ -241,12 +278,17 @@ class TestWholeLines:
     def test_longer_line_is_no_second_match(self) -> None:
         diff = "-t = 3\n+t = 5"
         assert apply_diff_hunks("t = 3\nt = 30\n", diff).content == "t = 5\nt = 30\n"
-        result = apply_diff_hunks("t = 3\nmax_t = 3\nt = 30\nt = 3\n", diff, replace_all=True)
+        result = apply_diff_hunks(
+            "t = 3\nmax_t = 3\nt = 30\nt = 3\n", diff, replace_all=True
+        )
         assert result.content == "t = 5\nmax_t = 3\nt = 30\nt = 5\n"
 
     def test_blank_lines_at_the_end_have_to_match(self) -> None:
         diff = " a\n-b\n+B\n "
-        assert apply_diff_hunks("a\nb\nc\n\na\nb\n\nc\n", diff).hunk_results[0].start_line == 5
+        assert (
+            apply_diff_hunks("a\nb\nc\n\na\nb\n\nc\n", diff).hunk_results[0].start_line
+            == 5
+        )
         # an editor shows an empty line after the last line break
         assert apply_diff_hunks("a\nb\n", diff).content == "a\nB\n"
 
@@ -261,7 +303,9 @@ class TestWholeLines:
         diff = " log()\n-run()\n+stop()"
         with pytest.raises(RetryableError):
             apply_diff_hunks(content, diff)
-        assert apply_diff_hunks_with_hint(content, diff, 8).hunk_results[0].start_line == 7
+        assert (
+            apply_diff_hunks_with_hint(content, diff, 8).hunk_results[0].start_line == 7
+        )
 
 
 class TestRemovedLines:
@@ -291,7 +335,10 @@ class TestRemovedLines:
         assert result.content == expected
 
     def test_replace_all(self) -> None:
-        assert apply_diff_hunks("a\nx\n  x\nb\nx", "-x", replace_all=True).content == "a\nb\n"
+        assert (
+            apply_diff_hunks("a\nx\n  x\nb\nx", "-x", replace_all=True).content
+            == "a\nb\n"
+        )
 
     def test_line_numbers(self) -> None:
         for diff in ("-b\n-c", " b\n-c", " b\n-c\n+d", "-b\n c"):
