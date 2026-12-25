@@ -488,8 +488,8 @@ def parse_locationless_diff(diff_text: str) -> list[DiffHunk]:
     - Non-diff content lines
 
     Also handles:
-    - Content wrapped in <diff>...</diff> tags
-    - Content wrapped in ```diff...``` code blocks
+    - Content wrapped in <diff>...</diff> tags (one or more)
+    - Content wrapped in ```diff...``` code blocks (one or more)
     - Standard diff headers (---, +++, @@, etc.) which are skipped
 
     Args:

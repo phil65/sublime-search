@@ -16,7 +16,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
 
-use crate::diff_parser::file_headers;
+use crate::diff_parser::{file_headers, DiffHunk};
 
 /// Result of a successful replacement operation.
 #[derive(Debug, Clone)]
@@ -107,6 +107,21 @@ const STRATEGIES: [(&str, Replacer, bool); 8] = [
     ("context_aware", context_aware_replacer, true),
 ];
 
+/// What the text to replace stands for.
+#[derive(Clone, Copy)]
+enum Unit {
+    /// Any text
+    Text,
+    /// The lines of a diff hunk, joined with `\n`
+    Lines {
+        /// Whether the last line is a removed one: its line break goes as well, and the new lines
+        /// have their own
+        removes_last: bool,
+        /// Whether all lines are removed ones, so that nothing is left of the first line either
+        only_removes: bool,
+    },
+}
+
 // ============================================================================
 // Main API
 // ============================================================================
@@ -123,9 +138,67 @@ pub fn replace_content(
     replace_all: bool,
     line_hint: Option<u32>,
 ) -> Result<ReplaceResult, ReplaceError> {
+    replace(
+        content,
+        old_string,
+        new_string,
+        replace_all,
+        line_hint,
+        Unit::Text,
+    )
+}
+
+/// Apply a diff hunk with the strategies of `replace_content`.
+///
+/// It only matches whole lines, apart from indentation.
+pub(crate) fn replace_hunk(
+    content: &str,
+    hunk: &DiffHunk,
+    replace_all: bool,
+    line_hint: Option<u32>,
+) -> Result<ReplaceResult, ReplaceError> {
+    if hunk.old_text == hunk.new_text {
+        return Err(ReplaceError::NoChange);
+    }
+
+    let is_removed = |line: &str| line.starts_with('-');
+    let removes_last = hunk.raw.lines().last().is_some_and(is_removed);
+    let only_removes = hunk.raw.lines().all(is_removed);
+    let mut new_text = hunk.new_text.clone();
+    if removes_last && !only_removes {
+        new_text.push('\n');
+    }
+    replace(
+        content,
+        &hunk.old_text,
+        &new_text,
+        replace_all,
+        line_hint,
+        Unit::Lines {
+            removes_last,
+            only_removes,
+        },
+    )
+}
+
+fn replace(
+    content: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+    line_hint: Option<u32>,
+    unit: Unit,
+) -> Result<ReplaceResult, ReplaceError> {
     // Matching runs on LF-normalized text; a file whose line endings are all CRLF gets
     // them back, so a one-line edit doesn't rewrite every line ending.
-    let mut result = replace_content_lf(content, old_string, new_string, replace_all, line_hint)?;
+    let mut result = replace_lf(
+        content,
+        old_string,
+        new_string,
+        replace_all,
+        line_hint,
+        unit,
+    )?;
     if uses_crlf(content) {
         result.content = result.content.replace('\n', "\r\n");
         result.matched_text = result.matched_text.replace('\n', "\r\n");
@@ -139,12 +212,13 @@ fn uses_crlf(content: &str) -> bool {
     crlf > 0 && crlf == content.matches('\n').count()
 }
 
-fn replace_content_lf(
+fn replace_lf(
     content: &str,
     old_string: &str,
     new_string: &str,
     replace_all: bool,
     line_hint: Option<u32>,
+    unit: Unit,
 ) -> Result<ReplaceResult, ReplaceError> {
     // Validate inputs
     if old_string.is_empty() {
@@ -172,10 +246,23 @@ fn replace_content_lf(
         &STRATEGIES[..]
     };
 
+    // The strategies ignore blank lines at the end, but those of a hunk have to be there
+    let (search_text, blank_lines) = match unit {
+        Unit::Text => (old_string.as_str(), 0),
+        Unit::Lines { .. } => split_blank_lines(&old_string),
+    };
+
     for &(strategy, replacer, whole_lines) in strategies {
         // The first strategy that finds something decides, also if it is ambiguous: a later one
         // may see only one of the places
-        let mut ranges = find_ranges(&content, &replacer(&content, &old_string), whole_lines);
+        let texts = replacer(&content, search_text);
+        let mut ranges = find_ranges(&content, &texts, whole_lines, |range| match unit {
+            Unit::Text => fit_text(&content, range, &old_string, &new_string, strategy),
+            Unit::Lines {
+                removes_last,
+                only_removes,
+            } => fit_lines(&content, range, blank_lines, removes_last, only_removes),
+        });
         if ranges.is_empty() {
             continue;
         }
@@ -204,10 +291,21 @@ fn replace_content_lf(
         }
 
         let matched_text = content[ranges[0].clone()].to_string();
+        let mut end_line = lines[first] + matched_text.matches('\n').count();
+        let ends_with_blank_line = matches!(
+            unit,
+            Unit::Lines {
+                removes_last: false,
+                ..
+            }
+        );
+        if matched_text.ends_with('\n') && !ends_with_blank_line {
+            end_line -= 1;
+        }
         return Ok(ReplaceResult {
             content: replace_ranges(&content, &ranges, &new_string),
             start_line: lines[first],
-            end_line: lines[first] + matched_text.matches('\n').count(),
+            end_line,
             matched_text,
             strategy: strategy.to_string(),
         });
@@ -225,8 +323,14 @@ fn replace_content_lf(
 
 /// All places in `content` where one of `texts` occurs, in order.
 ///
-/// With `whole_lines`, only those that start and end with a line count.
-fn find_ranges(content: &str, texts: &[String], whole_lines: bool) -> Vec<Range<usize>> {
+/// With `whole_lines`, only those that start and end with a line count. `fit` returns the range to
+/// replace, or None if the place doesn't fit.
+fn find_ranges(
+    content: &str,
+    texts: &[String],
+    whole_lines: bool,
+    fit: impl Fn(Range<usize>) -> Option<Range<usize>>,
+) -> Vec<Range<usize>> {
     let texts: BTreeSet<&str> = texts.iter().map(String::as_str).collect();
     let mut ranges: Vec<Range<usize>> = texts
         .into_iter()
@@ -241,9 +345,117 @@ fn find_ranges(content: &str, texts: &[String], whole_lines: bool) -> Vec<Range<
                 || (before.is_empty() || before.ends_with('\n'))
                     && (after.is_empty() || after.starts_with('\n'))
         })
+        .filter_map(fit)
         .collect();
     ranges.sort_by_key(|range| (range.start, range.end));
+    ranges.dedup();
     ranges
+}
+
+/// The range to replace for `old_string`, given the part of it that `strategy` has matched.
+fn fit_text(
+    content: &str,
+    mut range: Range<usize>,
+    old_string: &str,
+    new_string: &str,
+    strategy: &str,
+) -> Option<Range<usize>> {
+    if strategy == "trimmed_boundary" {
+        // The whitespace that was cut off says that a line starts or ends there
+        if old_string.starts_with(char::is_whitespace) {
+            let start = line_start(content, range.start);
+            if !is_blank(&content[start..range.start]) {
+                return None;
+            }
+            let has_line_break = |text: &str| text.starts_with('\n');
+            let line_break = has_line_break(old_string) && has_line_break(new_string) && start > 0;
+            range.start = start - usize::from(line_break);
+        }
+        if old_string.ends_with(char::is_whitespace) {
+            let end = line_end(content, range.end);
+            if !is_blank(&content[range.end..end]) {
+                return None;
+            }
+            range.end = end;
+        }
+    }
+
+    // The strategies ignore line breaks at the end: if new_string has its own, or nothing is
+    // left of the line, those of old_string are replaced as well
+    if new_string.is_empty() || new_string.ends_with('\n') {
+        let line_breaks = |text: &str| text.len() - text.trim_end_matches('\n').len();
+        let missing = line_breaks(old_string).saturating_sub(line_breaks(&content[range.clone()]));
+        let following = &content[range.end..];
+        let present = following.len() - following.trim_start_matches('\n').len();
+        range.end += present.min(missing);
+    }
+    Some(range)
+}
+
+/// The range to replace for the lines of a hunk, of which `range` is the text without the last
+/// `blank_lines`. None if there is other text in the first or last line, or no blank lines follow.
+fn fit_lines(
+    content: &str,
+    mut range: Range<usize>,
+    blank_lines: usize,
+    removes_last: bool,
+    only_removes: bool,
+) -> Option<Range<usize>> {
+    let start = line_start(content, range.start);
+    let mut end = line_end(content, range.end);
+    if !is_blank(&content[start..range.start]) || !is_blank(&content[range.end..end]) {
+        return None;
+    }
+
+    for _ in 0..blank_lines {
+        let next = end + 1;
+        // the end of the text after a line break counts as a blank line
+        if next > content.len() {
+            return None;
+        }
+        end = line_end(content, next);
+        if !is_blank(&content[next..end]) {
+            return None;
+        }
+        range.end = end;
+    }
+
+    if removes_last {
+        range.end = (end + 1).min(content.len());
+    }
+    if only_removes {
+        range.start = start;
+    }
+    Some(range)
+}
+
+/// Split off the blank lines at the end: the text before them and their number.
+fn split_blank_lines(text: &str) -> (&str, usize) {
+    let mut end = text.len();
+    let mut count = 0;
+    while let Some(line_break) = text[..end].rfind('\n') {
+        if !is_blank(&text[line_break..end]) {
+            break;
+        }
+        end = line_break;
+        count += 1;
+    }
+    (&text[..end], count)
+}
+
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+fn line_start(content: &str, index: usize) -> usize {
+    content[..index].rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// The end of the line, before its line break.
+fn line_end(content: &str, index: usize) -> usize {
+    content[index..]
+        .find('\n')
+        .map_or(content.len(), |i| index + i)
 }
 
 /// The (1-based) line in which each of the sorted `ranges` starts.
@@ -551,11 +763,9 @@ fn whitespace_normalized_replacer(content: &str, find: &str) -> Vec<String> {
     let mut found_matches: HashSet<String> = HashSet::new();
     let mut results = Vec::new();
 
-    // Try to match the entire content first
+    // Try to match the entire content first (like the lines below without the final line break)
     if normalize_whitespace(content) == normalized_find {
-        if found_matches.insert(content.to_string()) {
-            results.push(content.to_string());
-        }
+        results.push(content.trim_matches('\n').to_string());
         return results;
     }
 

@@ -4,8 +4,9 @@
 // line numbers (locationless diffs) and apply them to content using
 // fuzzy matching strategies.
 
-use crate::content_replacer::{replace_content, ReplaceError};
+use crate::content_replacer::{replace_hunk, ReplaceError};
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// A single diff hunk representing one edit operation.
@@ -58,11 +59,26 @@ pub enum ApplyDiffError {
     NoHunksApplied { message: String },
 }
 
-// Compiled regex patterns for diff extraction
-static DIFF_TAG_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)<diff>(.*?)</diff>").unwrap());
-static CODE_BLOCK_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)```diff\n?(.*?)```").unwrap());
+/// The text before a diff, and the one after it.
+struct Markers {
+    opening: Regex,
+    /// The opening marker at the start of any other line
+    next_opening: &'static str,
+    closing: &'static str,
+}
+
+// The opening marker has a line of its own: the lines of a diff start with a space, `+` or `-`, also
+// if their text is a code fence. For the closing one see `find_closing`.
+static DIFF_TAGS: LazyLock<Markers> = LazyLock::new(|| Markers {
+    opening: Regex::new(r"(?m)^[ \t]*<diff>").unwrap(),
+    next_opening: "\n<diff>",
+    closing: "</diff>",
+});
+static CODE_FENCES: LazyLock<Markers> = LazyLock::new(|| Markers {
+    opening: Regex::new(r"(?m)(?:\A\s*|^)```diff[^\n]*\n").unwrap(),
+    next_opening: "\n```diff",
+    closing: "```",
+});
 
 /// For each line, whether it is a `--- old-file` / `+++ new-file` header or a bare `---` / `+++`
 /// between two diffs.
@@ -151,26 +167,20 @@ fn names_files(old: &str, new: &str) -> bool {
 pub fn parse_locationless_diff(diff_text: &str) -> Vec<DiffHunk> {
     let mut hunks = Vec::new();
 
-    // Extract content between <diff> tags if present
-    let diff_text = if let Some(caps) = DIFF_TAG_REGEX.captures(diff_text) {
-        caps.get(1).map_or(diff_text, |m| m.as_str())
-    } else {
-        diff_text
-    };
-
-    // Also handle ```diff ... ``` code blocks
-    let diff_text = if let Some(caps) = CODE_BLOCK_REGEX.captures(diff_text) {
-        caps.get(1).map_or(diff_text, |m| m.as_str())
-    } else {
-        diff_text
-    };
+    // Extract content between <diff> tags if present, and also handle ```diff ... ``` code blocks
+    let diff_text = join_blocks(&DIFF_TAGS, diff_text);
+    let diff_text = join_blocks(&CODE_FENCES, &diff_text);
 
     // Strip only leading/trailing newlines, not spaces (which are meaningful in diffs)
     let diff_text = diff_text.trim_matches(|c| c == '\n' || c == '\r');
 
     let mut current_hunk_lines: Vec<&str> = Vec::new();
 
-    let lines: Vec<&str> = diff_text.lines().collect();
+    // `\ No newline at end of file` follows the line it is about, also in the middle of a hunk
+    let lines: Vec<&str> = diff_text
+        .lines()
+        .filter(|line| !line.starts_with("\\ "))
+        .collect();
     let headers = file_headers(&lines);
     for (i, &line) in lines.iter().enumerate() {
         // Headers are no content; they end the hunk before them
@@ -225,6 +235,73 @@ pub fn parse_locationless_diff(diff_text: &str) -> Vec<DiffHunk> {
     hunks
 }
 
+/// The contents of all blocks between `markers`, as separate hunks, or `text` if there are none.
+fn join_blocks<'a>(markers: &Markers, text: &'a str) -> Cow<'a, str> {
+    let mut blocks: Vec<&str> = Vec::new();
+    let mut position = 0;
+    while let Some(opening) = markers.opening.find_at(text, position) {
+        position = opening.end();
+        let line_before = text[..opening.start()].lines().next_back();
+        if opening.as_str().starts_with([' ', '\t']) && line_before.is_some_and(is_diff_line) {
+            continue; // a context line
+        }
+
+        // A block without a closing marker ends where the next one starts
+        let rest = &text[position..];
+        let next = rest.find(markers.next_opening).map(|i| i + 1);
+        let block = &rest[..next.unwrap_or(rest.len())];
+        if let Some((end, after)) = find_closing(block, markers.closing) {
+            blocks.push(&block[..end]);
+            position += after;
+        } else if let Some(next) = next {
+            blocks.push(block);
+            position += next;
+        }
+    }
+    if blocks.is_empty() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(blocks.join("\n\n"))
+    }
+}
+
+/// Where the diff at the start of `text` ends, and where its closing marker ends.
+///
+/// The marker should have a line of its own. Models also indent it or put it at the end of the last
+/// diff line, but there it can be the text of the file as well: it only counts if the diff doesn't
+/// go on after it.
+fn find_closing(text: &str, marker: &str) -> Option<(usize, usize)> {
+    let mut found = None;
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let after = start + line.len();
+        let line = line.trim_end();
+        if line == marker {
+            return Some((start, after));
+        }
+        if let Some(before) = line.strip_suffix(marker) {
+            // Indented, it can be a context line, also before a blank line and another hunk. An
+            // added or removed line with nothing else is one of the file, such as a code fence.
+            let is_indented = before.trim().is_empty();
+            let is_next = |line: &&str| !is_indented || !line.trim().is_empty();
+            let next = text[after..].lines().find(is_next);
+            if !matches!(before, "+" | "-") && !next.is_some_and(is_diff_line) {
+                let end = start + if is_indented { 0 } else { before.len() };
+                found = Some((end, after));
+            }
+        } else if found.is_some() && !line.is_empty() && !is_diff_line(line) {
+            break; // the text after the diff
+        }
+        start = after;
+    }
+    found
+}
+
+/// Whether the line belongs to a hunk or starts one.
+fn is_diff_line(line: &str) -> bool {
+    line.starts_with(['+', '-', ' ', '\\']) || line.starts_with("@@")
+}
+
 /// Parse a single diff hunk into old/new text.
 ///
 /// # Arguments
@@ -273,7 +350,7 @@ fn parse_single_hunk(lines: &[&str]) -> Option<DiffHunk> {
 /// Apply locationless diff edits to content.
 ///
 /// Parses diff format and applies each hunk using content matching
-/// via the multi-strategy replace_content function.
+/// via the strategies of replace_content.
 ///
 /// # Arguments
 /// * `content` - The original file content
@@ -312,14 +389,8 @@ pub fn apply_diff_hunks(
             continue;
         }
 
-        // Try to apply this hunk using replace_content
-        match replace_content(
-            &current_content,
-            &hunk.old_text,
-            &hunk.new_text,
-            replace_all,
-            None,
-        ) {
+        // Try to apply this hunk using the strategies of replace_content
+        match replace_hunk(&current_content, hunk, replace_all, None) {
             Ok(result) => {
                 current_content = result.content;
                 applied_count += 1;
@@ -421,14 +492,8 @@ pub fn apply_diff_hunks_with_hint(
             continue;
         }
 
-        // Try to apply this hunk using replace_content with line hint
-        match replace_content(
-            &current_content,
-            &hunk.old_text,
-            &hunk.new_text,
-            false,
-            line_hint,
-        ) {
+        // Try to apply this hunk using the strategies of replace_content with line hint
+        match replace_hunk(&current_content, hunk, false, line_hint) {
             Ok(result) => {
                 current_content = result.content;
                 applied_count += 1;
