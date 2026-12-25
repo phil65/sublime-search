@@ -14,6 +14,7 @@
 //! 8. Context-aware - Use anchor lines for context matching
 
 use std::collections::{BTreeSet, HashSet};
+use std::ops::Range;
 
 use crate::diff_parser::file_headers;
 
@@ -62,20 +63,49 @@ pub struct FuzzyMatchInfo {
 /// Threshold for fuzzy string equality (0.0 to 1.0).
 const FUZZY_THRESHOLD: f64 = 0.8;
 
-/// Single candidate similarity threshold.
+/// Similarity threshold for a block between two matching anchor lines.
 /// Set to 0.6 to require meaningful similarity between search and content blocks.
 /// A threshold of 0.0 would accept any block where first/last lines match,
 /// regardless of middle content similarity, which can replace wrong code silently.
-const SINGLE_CANDIDATE_THRESHOLD: f64 = 0.6;
+const BLOCK_THRESHOLD: f64 = 0.6;
 
-/// Multiple candidates similarity threshold.
-const MULTIPLE_CANDIDATES_THRESHOLD: f64 = 0.3;
+/// How many times as much as the best block all others must differ from the search text for the
+/// match to be unambiguous.
+const CLEAR_WINNER_FACTOR: f64 = 3.0;
+
+/// Similarity threshold for each single line of a block. A line below it is not the one that the
+/// search text means: replacing the block would delete a line that the caller doesn't know of.
+const LINE_THRESHOLD: f64 = 0.5;
+
+/// How many characters may differ in the first line of text if the search text starts with a blank
+/// line. That line tells a block from a similar one (another function with nearly the same body), so
+/// it has to be the same apart from a typo; without the blank line, it has to be equal.
+const MAX_TYPOS_IN_FIRST_LINE: usize = 2;
 
 /// Minimum lines required for block anchor matching.
 const MIN_LINES_FOR_BLOCK: usize = 3;
 
 /// Minimum similarity ratio for context-aware matching.
 const MIN_SIMILARITY_RATIO: f64 = 0.5;
+
+/// Returns the texts in the content that match the search text.
+type Replacer = fn(&str, &str) -> Vec<String>;
+
+/// The strategies in the order they are tried: name, function, and whether it returns whole lines.
+const STRATEGIES: [(&str, Replacer, bool); 8] = [
+    ("simple", simple_replacer, false),
+    ("line_trimmed", line_trimmed_replacer, true),
+    ("block_anchor", block_anchor_replacer, true),
+    (
+        "whitespace_normalized",
+        whitespace_normalized_replacer,
+        true,
+    ),
+    ("indentation_flexible", indentation_flexible_replacer, true),
+    ("escape_normalized", escape_normalized_replacer, false),
+    ("trimmed_boundary", trimmed_boundary_replacer, false),
+    ("context_aware", context_aware_replacer, true),
+];
 
 // ============================================================================
 // Main API
@@ -135,119 +165,170 @@ fn replace_content_lf(
     let old_string = old_string.replace("\r\n", "\n");
     let new_string = new_string.replace("\r\n", "\n");
 
-    // Track the search_text that had multiple matches (for error reporting)
-    let mut multiple_match_text: Option<String> = None;
+    // Blank text gives the fuzzy strategies nothing to go by: trimmed, it is found everywhere
+    let strategies = if old_string.trim().is_empty() {
+        &STRATEGIES[..1]
+    } else {
+        &STRATEGIES[..]
+    };
 
-    // Define replacer strategies in order
-    let strategies: Vec<(&str, fn(&str, &str) -> Vec<String>)> = vec![
-        ("simple", simple_replacer),
-        ("line_trimmed", line_trimmed_replacer),
-        ("block_anchor", block_anchor_replacer),
-        ("whitespace_normalized", whitespace_normalized_replacer),
-        ("indentation_flexible", indentation_flexible_replacer),
-        ("escape_normalized", escape_normalized_replacer),
-        ("trimmed_boundary", trimmed_boundary_replacer),
-        ("context_aware", context_aware_replacer),
-    ];
-
-    let mut found_matches = false;
-
-    for (strategy_name, replacer) in &strategies {
-        let matches = replacer(&content, &old_string);
-        if matches.is_empty() {
+    for &(strategy, replacer, whole_lines) in strategies {
+        // The first strategy that finds something decides, also if it is ambiguous: a later one
+        // may see only one of the places
+        let mut ranges = find_ranges(&content, &replacer(&content, &old_string), whole_lines);
+        if ranges.is_empty() {
             continue;
         }
 
-        found_matches = true;
-
-        for search_text in &matches {
-            let Some(index) = content.find(search_text.as_str()) else {
-                continue;
-            };
-
-            if replace_all {
-                let new_content = content.replace(search_text.as_str(), &new_string);
-                let start_line = content[..index].matches('\n').count() + 1;
-                let end_line = start_line + search_text.matches('\n').count();
-
-                return Ok(ReplaceResult {
-                    content: new_content,
-                    matched_text: search_text.clone(),
-                    start_line,
-                    end_line,
-                    strategy: strategy_name.to_string(),
-                });
-            }
-
-            // Check for multiple occurrences
-            let last_index = content.rfind(search_text.as_str());
-            if last_index != Some(index) {
-                // Multiple occurrences found - track for error reporting
-                if multiple_match_text.is_none() {
-                    multiple_match_text = Some(search_text.clone());
-                }
-                if let Some(hint) = line_hint {
-                    if let Some(best_index) =
-                        find_closest_match(&content, search_text, hint as usize)
-                    {
-                        let new_content = format!(
-                            "{}{}{}",
-                            &content[..best_index],
-                            &new_string,
-                            &content[best_index + search_text.len()..]
-                        );
-                        let start_line = content[..best_index].matches('\n').count() + 1;
-                        let end_line = start_line + search_text.matches('\n').count();
-
-                        return Ok(ReplaceResult {
-                            content: new_content,
-                            matched_text: search_text.clone(),
-                            start_line,
-                            end_line,
-                            strategy: strategy_name.to_string(),
-                        });
-                    }
-                }
-                continue; // Multiple occurrences, need more context
-            }
-
-            // Single occurrence - replace it
-            let new_content = format!(
-                "{}{}{}",
-                &content[..index],
-                &new_string,
-                &content[index + search_text.len()..]
-            );
-            let start_line = content[..index].matches('\n').count() + 1;
-            let end_line = start_line + search_text.matches('\n').count();
-
-            return Ok(ReplaceResult {
-                content: new_content,
-                matched_text: search_text.clone(),
-                start_line,
-                end_line,
-                strategy: strategy_name.to_string(),
+        ranges = one_per_place(&content, ranges);
+        let lines = start_lines(&content, &ranges);
+        // Blocks that are only similar to old_string may differ from each other: replacing all of
+        // them by the same text would lose the differences
+        let same_text = !matches!(strategy, "block_anchor" | "context_aware")
+            || have_same_lines(&content, &ranges);
+        let mut first = 0;
+        if ranges.len() > 1 && !(replace_all && same_text) {
+            let closest = line_hint.filter(|_| !replace_all).and_then(|hint| {
+                (0..ranges.len()).min_by_key(|&i| lines[i].abs_diff(hint as usize))
             });
+            let Some(closest) = closest else {
+                let message =
+                    build_multiple_matches_error(&content, &old_string, &lines, replace_all);
+                return Err(ReplaceError::MultipleMatches {
+                    message,
+                    locations: lines,
+                });
+            };
+            first = closest;
+            ranges = vec![ranges[closest].clone()];
         }
-    }
 
-    if !found_matches {
-        // Build helpful error with fuzzy match context
-        let closest = find_best_fuzzy_match(&content, &old_string, FUZZY_THRESHOLD);
-        let message = build_not_found_error(&content, &old_string, closest.as_ref());
-
-        return Err(ReplaceError::NotFound {
-            message,
-            closest_match: closest,
+        let matched_text = content[ranges[0].clone()].to_string();
+        return Ok(ReplaceResult {
+            content: replace_ranges(&content, &ranges, &new_string),
+            start_line: lines[first],
+            end_line: lines[first] + matched_text.matches('\n').count(),
+            matched_text,
+            strategy: strategy.to_string(),
         });
     }
 
-    // Multiple matches found - use the actual search_text that matched
-    let search_for_locations = multiple_match_text.as_deref().unwrap_or(&old_string);
-    let locations = find_all_match_locations_exact(&content, search_for_locations);
-    let message = build_multiple_matches_error(&content, &old_string, &locations);
+    // Build helpful error with fuzzy match context
+    let closest = find_best_fuzzy_match(&content, &old_string, FUZZY_THRESHOLD);
+    let message = build_not_found_error(&content, &old_string, closest.as_ref());
 
-    Err(ReplaceError::MultipleMatches { message, locations })
+    Err(ReplaceError::NotFound {
+        message,
+        closest_match: closest,
+    })
+}
+
+/// All places in `content` where one of `texts` occurs, in order.
+///
+/// With `whole_lines`, only those that start and end with a line count.
+fn find_ranges(content: &str, texts: &[String], whole_lines: bool) -> Vec<Range<usize>> {
+    let texts: BTreeSet<&str> = texts.iter().map(String::as_str).collect();
+    let mut ranges: Vec<Range<usize>> = texts
+        .into_iter()
+        .flat_map(|text| {
+            find_match_positions(content, text)
+                .into_iter()
+                .map(|(_, start)| start..start + text.len())
+        })
+        .filter(|range| {
+            let (before, after) = (&content[..range.start], &content[range.end..]);
+            !whole_lines
+                || (before.is_empty() || before.ends_with('\n'))
+                    && (after.is_empty() || after.starts_with('\n'))
+        })
+        .collect();
+    ranges.sort_by_key(|range| (range.start, range.end));
+    ranges
+}
+
+/// The (1-based) line in which each of the sorted `ranges` starts.
+fn start_lines(content: &str, ranges: &[Range<usize>]) -> Vec<usize> {
+    let mut line = 1;
+    let mut counted_to = 0;
+    ranges
+        .iter()
+        .map(|range| {
+            line += content[counted_to..range.start].matches('\n').count();
+            counted_to = range.start;
+            line
+        })
+        .collect()
+}
+
+/// Of the sorted `ranges` that differ only in the blank lines around the same text, the widest one.
+///
+/// The strategies include as many of the blank lines as the search text has, so that is the right
+/// one: the others were found because the same text is somewhere else with fewer blank lines.
+fn one_per_place(content: &str, mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let place = |range: &Range<usize>| {
+        let text = &content[range.clone()];
+        let start = range.end - text.trim_start().len();
+        start..start + text.trim().len()
+    };
+    ranges.dedup_by(|range, before| {
+        let same_place = place(range) == place(before);
+        if same_place {
+            before.end = before.end.max(range.end);
+        }
+        same_place
+    });
+    ranges
+}
+
+/// Whether the text in all `ranges` is the same apart from indentation and blank lines.
+fn have_same_lines(content: &str, ranges: &[Range<usize>]) -> bool {
+    ranges.windows(2).all(|pair| {
+        let (a, b) = (&content[pair[0].clone()], &content[pair[1].clone()]);
+        text_lines(a).eq(text_lines(b))
+    })
+}
+
+/// The lines that aren't blank, trimmed.
+fn text_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|line| !line.is_empty())
+}
+
+/// The numbers of blank lines at the start and at the end.
+fn count_outer_blank_lines(lines: &[&str]) -> (usize, usize) {
+    let before = count_blank_lines(lines.iter());
+    (before, count_blank_lines(lines[before..].iter().rev()))
+}
+
+/// The range `text` of `lines` with the blank lines around it, but not more than the given numbers.
+fn with_blank_lines(
+    lines: &[&str],
+    text: Range<usize>,
+    (max_before, max_after): (usize, usize),
+) -> Range<usize> {
+    let before = count_blank_lines(lines[..text.start].iter().rev().take(max_before));
+    let after = count_blank_lines(lines[text.end..].iter().take(max_after));
+    text.start - before..text.end + after
+}
+
+/// The number of blank lines before the first other one.
+fn count_blank_lines<'a>(lines: impl Iterator<Item = &'a &'a str>) -> usize {
+    lines.take_while(|line| line.trim().is_empty()).count()
+}
+
+/// Put `new_text` in place of the sorted `ranges`; one that overlaps the one before stays.
+fn replace_ranges(content: &str, ranges: &[Range<usize>], new_text: &str) -> String {
+    let mut result = String::with_capacity(content.len() + new_text.len());
+    let mut done = 0;
+    for range in ranges {
+        if range.start < done {
+            continue;
+        }
+        result.push_str(&content[done..range.start]);
+        result.push_str(new_text);
+        done = range.end;
+    }
+    result.push_str(&content[done..]);
+    result
 }
 
 // ============================================================================
@@ -306,134 +387,117 @@ fn line_trimmed_replacer(content: &str, find: &str) -> Vec<String> {
 }
 
 /// Multi-line block matching using first/last line anchors with similarity scoring.
+///
+/// Blank lines don't count. A block may lack one line of the search text, but not have more:
+/// replacing it would delete lines that the search text doesn't mention. A much shorter one is
+/// only a part of the old code, as the first inner `}` looks like the last line.
+///
+/// If the search text starts with blank lines, so must the block: it gets as many of them as the
+/// search text has, or all if there are fewer. They are the anchor then, and the first line of text
+/// is compared like those in the middle, but may only have a typo.
+///
+/// Returns more than one block if there is no clear winner.
 fn block_anchor_replacer(content: &str, find: &str) -> Vec<String> {
-    let original_lines: Vec<&str> = content.lines().collect();
     let mut search_lines: Vec<&str> = find.lines().collect();
-
-    if search_lines.len() < MIN_LINES_FOR_BLOCK {
-        return vec![];
-    }
 
     // Remove trailing empty line if present
     if search_lines.last().map_or(false, |l| l.is_empty()) {
         search_lines.pop();
     }
 
-    let first_line_search = search_lines[0].trim();
-    let last_line_search = search_lines[search_lines.len() - 1].trim();
-    let search_block_size = search_lines.len();
-
-    // Find all candidate positions
-    let mut candidates: Vec<(usize, usize)> = Vec::new();
-
-    for i in 0..original_lines.len() {
-        if original_lines[i].trim() != first_line_search {
-            continue;
-        }
-
-        // Look for matching last line
-        for j in (i + 2)..original_lines.len() {
-            if original_lines[j].trim() == last_line_search {
-                candidates.push((i, j));
-                break;
-            }
-        }
-    }
-
-    if candidates.is_empty() {
+    if search_lines.len() < MIN_LINES_FOR_BLOCK {
         return vec![];
     }
 
-    if candidates.len() == 1 {
-        let (start_line, end_line) = candidates[0];
-        let similarity = calculate_block_similarity(
-            &original_lines,
-            &search_lines,
-            start_line,
-            end_line,
-            search_block_size,
-        );
+    let original_lines: Vec<&str> = content.lines().collect();
+    let search_text: Vec<&str> = text_lines(find).collect();
+    let last_line_search = search_lines[search_lines.len() - 1].trim();
+    let (blank_lines, _) = count_outer_blank_lines(&search_lines);
 
-        if similarity >= SINGLE_CANDIDATE_THRESHOLD {
-            let matched: Vec<&str> = original_lines[start_line..=end_line].to_vec();
-            return vec![matched.join("\n")];
-        }
-    } else {
-        // Multiple candidates - find best match
-        let mut best_match = None;
-        let mut max_similarity = -1.0_f64;
+    let mut candidates: Vec<(f64, Range<usize>)> = Vec::new();
 
-        for (start_line, end_line) in &candidates {
-            let similarity = calculate_block_similarity(
-                &original_lines,
-                &search_lines,
-                *start_line,
-                *end_line,
-                search_block_size,
-            );
-
-            if similarity > max_similarity {
-                max_similarity = similarity;
-                best_match = Some((*start_line, *end_line));
-            }
-        }
-
-        if max_similarity >= MULTIPLE_CANDIDATES_THRESHOLD {
-            if let Some((start_line, end_line)) = best_match {
-                let matched: Vec<&str> = original_lines[start_line..=end_line].to_vec();
-                return vec![matched.join("\n")];
-            }
-        }
-    }
-
-    vec![]
-}
-
-/// Calculate similarity between search block and candidate block.
-fn calculate_block_similarity(
-    original_lines: &[&str],
-    search_lines: &[&str],
-    start_line: usize,
-    end_line: usize,
-    search_block_size: usize,
-) -> f64 {
-    let actual_block_size = end_line - start_line + 1;
-    let lines_to_check = search_block_size
-        .saturating_sub(2)
-        .min(actual_block_size.saturating_sub(2));
-
-    if lines_to_check == 0 {
-        return 1.0;
-    }
-
-    let mut similarity = 0.0;
-    let mut checked = 0;
-
-    for j in 1..search_block_size
-        .saturating_sub(1)
-        .min(actual_block_size.saturating_sub(1))
-    {
-        let original_line = original_lines[start_line + j].trim();
-        let search_line = search_lines[j].trim();
-        let max_len = original_line
-            .chars()
-            .count()
-            .max(search_line.chars().count());
-
-        if max_len == 0 {
+    for start in 0..original_lines.len() {
+        let first_line = original_lines[start].trim();
+        let block_start = with_blank_lines(&original_lines, start..start, (blank_lines, 0)).start;
+        let is_start = if blank_lines == 0 {
+            search_text.first() == Some(&first_line)
+        } else {
+            block_start < start && is_same_first_line(first_line, search_text[0])
+        };
+        if !is_start {
             continue;
         }
 
-        let distance = levenshtein_distance(original_line, search_line);
-        similarity += 1.0 - (distance as f64 / max_len as f64);
-        checked += 1;
+        let block: Vec<(usize, &str)> = (start..original_lines.len())
+            .map(|i| (i, original_lines[i].trim()))
+            .filter(|(_, line)| !line.is_empty())
+            .take(search_text.len())
+            .collect();
+        let best = [block.len(), block.len().saturating_sub(1)]
+            .into_iter()
+            .filter(|&len| len >= 2 && block[len - 1].1 == last_line_search)
+            .map(|len| {
+                let lines: Vec<&str> = block[..len].iter().map(|(_, line)| *line).collect();
+                let similarity = calculate_block_similarity(&lines, &search_text, blank_lines > 0);
+                (similarity, block_start..block[len - 1].0 + 1)
+            })
+            .reduce(|a, b| if b.0 > a.0 { b } else { a });
+        candidates.extend(best.filter(|(similarity, _)| *similarity >= BLOCK_THRESHOLD));
     }
 
-    if checked > 0 {
-        similarity / checked as f64
-    } else {
-        1.0
+    let best = candidates.iter().map(|c| c.0).fold(0.0, f64::max);
+    candidates
+        .into_iter()
+        .filter(|(similarity, _)| 1.0 - similarity <= (1.0 - best) * CLEAR_WINNER_FACTOR)
+        .map(|(_, lines)| original_lines[lines].join("\n"))
+        .collect()
+}
+
+/// Mean similarity of the lines before the last one, without the first one unless `compare_first`.
+///
+/// `search_text` may have one line more than `block`, which counts as not similar at all. If one of
+/// the others is a different line, so is the whole block.
+fn calculate_block_similarity(block: &[&str], search_text: &[&str], compare_first: bool) -> f64 {
+    let first = usize::from(!compare_first);
+    let last = search_text.len() - 1;
+    if last == first {
+        return 1.0;
     }
+
+    let mut search_text = search_text.to_vec();
+    if block.len() == last {
+        if search_text[last - 1] == search_text[last] {
+            return 0.0; // the block may end one line (`}`) too early
+        }
+        let extra = (first..last).find(|&i| block[i] != search_text[i]);
+        search_text.remove(extra.unwrap_or(last - 1));
+    }
+
+    let similarity: Option<f64> = (first..block.len() - 1)
+        .map(|i| line_similarity(block[i], search_text[i]))
+        .sum();
+    similarity.unwrap_or(0.0) / (last - first) as f64
+}
+
+/// Whether the first line of text after blank lines is the one of the search text (both trimmed).
+fn is_same_first_line(line: &str, search_line: &str) -> bool {
+    let line_chars: Vec<char> = line.chars().collect();
+    let search_chars: Vec<char> = search_line.chars().collect();
+    let max_len = line_chars.len().max(search_chars.len());
+    bounded_levenshtein(&line_chars, &search_chars, MAX_TYPOS_IN_FIRST_LINE)
+        .is_some_and(|distance| similarity_from_distance(distance, max_len) >= LINE_THRESHOLD)
+}
+
+/// Similarity of two trimmed lines, or None if they are different lines.
+fn line_similarity(line: &str, search_line: &str) -> Option<f64> {
+    if line.is_empty() != search_line.is_empty() {
+        return None;
+    }
+    let max_len = line.chars().count().max(search_line.chars().count());
+    let distance = levenshtein_distance(line, search_line);
+    let similarity = similarity_from_distance(distance, max_len);
+    // One typo is a large part of a short line
+    (distance <= 1 || similarity >= LINE_THRESHOLD).then_some(similarity)
 }
 
 /// Whitespace-normalized matching replacer.
@@ -500,11 +564,15 @@ fn whitespace_normalized_replacer(content: &str, find: &str) -> Vec<String> {
 
     // Multi-line matches
     if find_lines.len() > 1 && lines.len() >= find_lines.len() {
+        let blank_lines = count_outer_blank_lines(&find_lines);
         for i in 0..=lines.len() - find_lines.len() {
-            let block: Vec<&str> = lines[i..i + find_lines.len()].to_vec();
-            let block_content = block.join("\n");
+            let end = i + find_lines.len();
 
-            if normalize_whitespace(&block_content) == normalized_find {
+            if normalize_whitespace(&lines[i..end].join("\n")) == normalized_find {
+                // Other blank lines around the text than those of the search text stay
+                let (before, after) = count_outer_blank_lines(&lines[i..end]);
+                let block = with_blank_lines(&lines, i + before..end - after, blank_lines);
+                let block_content = lines[block].join("\n");
                 if found_matches.insert(block_content.clone()) {
                     results.push(block_content);
                 }
@@ -626,27 +694,7 @@ fn trimmed_boundary_replacer(content: &str, find: &str) -> Vec<String> {
         return vec![]; // Already trimmed
     }
 
-    let mut results = Vec::new();
-
-    // Try trimmed version
-    if content.contains(trimmed_find) {
-        results.push(trimmed_find.to_string());
-    }
-
-    // Try finding blocks where trimmed content matches
-    let lines: Vec<&str> = content.lines().collect();
-    let find_lines: Vec<&str> = find.lines().collect();
-
-    if !find_lines.is_empty() && lines.len() >= find_lines.len() {
-        for i in 0..=lines.len() - find_lines.len() {
-            let block = lines[i..i + find_lines.len()].join("\n");
-            if block.trim() == trimmed_find && !results.contains(&block) {
-                results.push(block);
-            }
-        }
-    }
-
-    results
+    simple_replacer(content, trimmed_find)
 }
 
 /// Context-aware matching using anchor lines.
@@ -667,6 +715,7 @@ fn context_aware_replacer(content: &str, find: &str) -> Vec<String> {
     let content_lines: Vec<&str> = content.lines().collect();
     let first_line = find_lines[0].trim();
     let last_line = find_lines[find_lines.len() - 1].trim();
+    let (blank_lines, _) = count_outer_blank_lines(&find_lines);
 
     let mut results = Vec::new();
 
@@ -686,6 +735,7 @@ fn context_aware_replacer(content: &str, find: &str) -> Vec<String> {
             if block_lines.len() == find_lines.len() {
                 let mut matching_lines = 0;
                 let mut total_non_empty = 0;
+                let mut has_different_line = false;
 
                 for k in 1..block_lines.len() - 1 {
                     let block_line = block_lines[k].trim();
@@ -695,13 +745,18 @@ fn context_aware_replacer(content: &str, find: &str) -> Vec<String> {
                         total_non_empty += 1;
                         if block_line == find_line {
                             matching_lines += 1;
+                        } else if line_similarity(block_line, find_line).is_none()
+                            || k == blank_lines && !is_same_first_line(block_line, find_line)
+                        {
+                            has_different_line = true;
                         }
                     }
                 }
 
                 // Require at least 50% similarity
-                if total_non_empty == 0
-                    || (matching_lines as f64 / total_non_empty as f64) >= MIN_SIMILARITY_RATIO
+                if !has_different_line
+                    && (total_non_empty == 0
+                        || (matching_lines as f64 / total_non_empty as f64) >= MIN_SIMILARITY_RATIO)
                 {
                     results.push(block_lines.join("\n"));
                 }
@@ -750,31 +805,6 @@ fn levenshtein_distance(s1: &str, s2: &str) -> usize {
     }
 
     prev_row[len2]
-}
-
-/// Find the occurrence of search_text closest to line_hint.
-fn find_closest_match(content: &str, search_text: &str, line_hint: usize) -> Option<usize> {
-    let matches = find_match_positions(content, search_text);
-
-    if matches.is_empty() {
-        return None;
-    }
-
-    // Find the match closest to line_hint
-    matches
-        .into_iter()
-        .min_by_key(|(line, _)| (*line as isize - line_hint as isize).unsigned_abs())
-        .map(|(_, index)| index)
-}
-
-/// Find all line numbers where search_text starts (exact substring matching).
-/// Unlike find_all_match_locations, this does proper exact matching instead of
-/// just checking if the first line is contained.
-fn find_all_match_locations_exact(content: &str, search_text: &str) -> Vec<usize> {
-    find_match_positions(content, search_text)
-        .into_iter()
-        .map(|(line, _)| line)
-        .collect()
 }
 
 /// All (overlapping) occurrences of `search_text` as (1-based line, byte index).
@@ -1128,7 +1158,14 @@ fn build_not_found_error(
 }
 
 /// Build error message for multiple matches with content previews.
-fn build_multiple_matches_error(content: &str, old_string: &str, locations: &[usize]) -> String {
+///
+/// `replace_all` says that it was given, but doesn't apply as the matches differ.
+fn build_multiple_matches_error(
+    content: &str,
+    old_string: &str,
+    locations: &[usize],
+    replace_all: bool,
+) -> String {
     let search_preview: String = old_string
         .lines()
         .next()
@@ -1172,14 +1209,22 @@ fn build_multiple_matches_error(content: &str, old_string: &str, locations: &[us
         previews.push_str(&format!("\n  ... and {} more", locations.len() - 5));
     }
 
+    let advice = if replace_all {
+        "The matches are similar to old_string, but differ from each other, so they can't all be \
+         replaced by the same text. To fix, copy the exact text of the target location into \
+         old_string."
+    } else {
+        "To fix, include more surrounding context in old_string to uniquely identify \
+         the target location, or use replace_all=True to replace all occurrences, \
+         or provide a line_hint to select the closest match."
+    };
+
     format!(
         "Pattern found at multiple locations (lines: {}).\n\
          Search text starts with: \"{}{}\"\n\
          \nMatch previews:{}\
-         \n\nTo fix, include more surrounding context in old_string to uniquely identify \
-         the target location, or use replace_all=True to replace all occurrences, \
-         or provide a line_hint to select the closest match.",
-        location_str, search_preview, ellipsis, previews
+         \n\n{}",
+        location_str, search_preview, ellipsis, previews, advice
     )
 }
 
@@ -1277,11 +1322,46 @@ mod tests {
 
     #[test]
     fn test_block_anchor_similarity_scoring() {
-        let content = "def function():\n    print(\"hello world\")\n    x = 1\n    return True";
+        let content = "def function():\n    print(\"hello world\")\n    return True";
         let find = "def function():\n    print(\"hello python\")\n    return True"; // Different middle
         let matches = block_anchor_replacer(content, find);
         // Should match due to anchor lines and reasonable similarity
         assert_eq!(matches.len(), 1);
+    }
+
+    #[test]
+    fn test_block_anchor_block_length() {
+        let content = "def f():\n    a = 1\n\n    b = 2\n    c = 3\n    return a\n";
+        let block = content.trim_end();
+
+        // Blank lines don't count, and one line of the search text may be missing in the block
+        let find = "def f():\n    a = 11\n    b = 2\n    c = 3\n    return a";
+        assert_eq!(block_anchor_replacer(content, find), vec![block]);
+        let find = "def f():\n    a = 1\n    x()\n    b = 2\n    c = 3\n    return a";
+        assert_eq!(block_anchor_replacer(content, find), vec![block]);
+
+        // A line that the search text doesn't mention would be deleted
+        let find = "def f():\n    a = 1\n    b = 2\n    return a";
+        assert!(block_anchor_replacer(content, find).is_empty());
+
+        // Only a part of the block, up to the inner brace
+        let content = "f {\n  a(1);\n  b;\n  c;\n  if d {\n    e;\n  }\n} // f\n";
+        let find = "f {\n  a(1);\n  b;\n  c;\n  if d {\n    e;\n  }\n}";
+        assert!(block_anchor_replacer(content, find).is_empty());
+    }
+
+    #[test]
+    fn test_block_anchor_returns_all_blocks_without_a_clear_winner() {
+        let content = "f(\n  a = 11\n)\nf(\n  a = 12\n)\nf(\n  b = 345\n)\n";
+        assert_eq!(
+            block_anchor_replacer(content, "f(\n  a = 19\n)"),
+            vec!["f(\n  a = 11\n)", "f(\n  a = 12\n)"]
+        );
+        // One typo: the other blocks differ much more
+        assert_eq!(
+            block_anchor_replacer(content, "f(\n  b = 3456\n)"),
+            vec!["f(\n  b = 345\n)"]
+        );
     }
 
     #[test]
@@ -1494,19 +1574,6 @@ mod tests {
         assert_eq!(levenshtein_distance("abc", "abc"), 0);
         assert_eq!(levenshtein_distance("abc", "abd"), 1);
         assert_eq!(levenshtein_distance("kitten", "sitting"), 3);
-    }
-
-    #[test]
-    fn test_find_closest_match() {
-        let content = "line 1\nfoo\nline 3\nfoo\nline 5";
-
-        let result = find_closest_match(content, "foo", 2);
-        assert!(result.is_some());
-        // Should find the first "foo" which is closer to line 2
-
-        let result = find_closest_match(content, "foo", 4);
-        assert!(result.is_some());
-        // Should find the second "foo" which is closer to line 4
     }
 
     #[test]
@@ -1820,7 +1887,7 @@ def other_function():
         let matches = block_anchor_replacer(content, find);
 
         // Should NOT match because middle line similarity is too low
-        // This tests the SINGLE_CANDIDATE_THRESHOLD = 0.6 improvement
+        // This tests the BLOCK_THRESHOLD = 0.6 improvement
         assert!(
             matches.is_empty(),
             "Block anchor should reject low similarity matches"
@@ -1864,7 +1931,8 @@ def other_function():
             find_match_positions("ääää", "ää"),
             vec![(1, 0), (1, 2), (1, 4)]
         );
-        assert_eq!(find_closest_match("→a\n→a\n→a\n", "→a", 3), Some(10));
+        let result = replace_content("→a\n→a\n→a\n", "→a", "b", false, Some(3)).unwrap();
+        assert_eq!(result.content, "→a\n→a\nb\n");
     }
 
     #[test]

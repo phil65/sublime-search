@@ -10,6 +10,8 @@ These tests verify the improvements outlined in IMPROVEMENTS.md:
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from sublime_search import (
     RetryableError,
@@ -207,6 +209,186 @@ class TestReplaceContentBasic:
         assert result.error_type == "not_found"
         assert result.closest_match is not None
         assert result.closest_match.similarity > 0.8
+
+
+def _replace(content: str, old: str, new: str, **kwargs: Any) -> list[int] | str:
+    """The new content, or the lines of the matches (none if there is no match)."""
+    result = try_replace_content(content, old, new, **kwargs)
+    if result.result:
+        return result.result.content
+    assert result.retryable
+    return result.locations or []
+
+
+class TestAmbiguousMatches:
+    """Several matches are an error without `line_hint` or `replace_all`."""
+
+    def test_exact_matches_with_other_indentation(self) -> None:
+        """The second one was replaced, as a whole line it is unique."""
+        content = "def a():\n    return None\n\nif b:\n        return None\n"
+        assert _replace(content, "return None", "return 1") == [2, 5]
+        expected = "def a():\n    return None\n\nif b:\n        return 1\n"
+        assert _replace(content, "return None", "return 1", line_hint=5) == expected
+
+    def test_part_of_a_line_and_whole_line(self) -> None:
+        assert _replace("x = 1\nx = 10\n", "x = 1", "x = 2") == [1, 2]
+
+    def test_matches_that_differ_in_whitespace(self) -> None:
+        """The first one was replaced, also with a hint, and only that with replace_all."""
+        content = "if a:\n    x = 1\n    y = 2\nif b:\n        x = 1\n        y = 2\n"
+        old, new = "x = 1\ny = 2", "z"
+        assert _replace(content, old, new) == [2, 5]
+        expected = "if a:\n    x = 1\n    y = 2\nif b:\nz\n"
+        assert _replace(content, old, new, line_hint=6) == expected
+        assert _replace(content, old, new, replace_all=True) == "if a:\nz\nif b:\nz\n"
+
+    def test_overlapping_matches(self) -> None:
+        assert _replace("  x\nx\n  x\n", "x \nx ", "y") == [1, 2]
+        assert _replace("  x\nx\n  x\n", "x \nx ", "y", replace_all=True) == "y\n  x\n"
+
+    def test_similar_blocks(self) -> None:
+        """The first of the equally similar blocks was replaced."""
+        content = "f(\n  a = 11\n)\nf(\n  a = 12\n)\n"
+        old = "f(\n  a = 19\n)"
+        assert _replace(content, old, "NEW") == [1, 4]
+        assert _replace(content, old, "NEW", line_hint=5) == "f(\n  a = 11\n)\nNEW\n"
+        # they are not the same: one text can't replace both
+        assert _replace(content, old, "NEW", replace_all=True) == [1, 4]
+        assert _replace(content, old, "NEW", replace_all=True, line_hint=5) == [1, 4]
+        content = "f(\n  a = 11\n)\n  f(\n    a = 11\n  )\n"
+        assert _replace(content, old, "NEW", replace_all=True) == "NEW\nNEW\n"
+
+    def test_second_block_does_not_lower_the_threshold(self) -> None:
+        old = "start\n  abczzzzzzz\nend"
+        assert _replace("start\n  abcdefghij\nend\n", old, "NEW") == []
+        content = "start\n  aaaaaaaaaa\nend\nstart\n  abcdefghij\nend\n"
+        assert _replace(content, old, "NEW") == []
+
+
+class TestBlockLength:
+    """A block between two matching lines must not be much longer or shorter than old_string."""
+
+    def test_typo_in_a_block_with_an_inner_brace(self) -> None:
+        """The first `}` counted as the end: the rest of the function stayed behind."""
+        content = "fn f() {\n    if a {\n        x();\n    }\n    y(1);\n    z();\n}\n"
+        old, new = content.replace("y(1)", "y(2)").strip(), "fn f() {}"
+        assert _replace(content, old, new) == "fn f() {}\n"
+
+    def test_lines_that_old_string_leaves_out_are_kept(self) -> None:
+        """They were deleted."""
+        steps = "".join(f"    step_{i}()\n" for i in range(20))
+        content = f"def load(p):\n    data = read(p)\n{steps}    return data\n"
+        old = "def load(p):\n    data = read_all(p)\n    return data"
+        assert _replace(content, old, "NEW") == []
+        content = "def f():\n    a = 1\n    b = 2\n    c = 3\n    return a\n"
+        assert _replace(content, content.replace("    b = 2\n", ""), "NEW") == []
+
+    @pytest.mark.parametrize("count", [1, 3, 10])
+    def test_line_that_old_string_does_not_know_is_kept(self, count: int) -> None:
+        """If most lines were the same, one that had changed in the file was overwritten."""
+        same = "".join(f"    step_{i}()\n" for i in range(count))
+        content = f"def f():\n{same}    timeout = 30  # raised for the slow host\n    return 1\n"
+        old = f"def f():\n{same}    log.debug('start')\n    return 1"
+        assert _replace(content, old, "NEW") == []
+        # a typo or a few different words are fine
+        old = f"def f():\n{same}    timeout = 30  # raised for slow hosts\n    return 1"
+        assert _replace(content, old, "NEW") == "NEW\n"
+
+    def test_two_lines_and_an_empty_one(self) -> None:
+        """Nothing was compared: everything between them was replaced."""
+        content = "def f():\n    a = 1\n    b = 2\n    return a\n"
+        assert _replace(content, "def f():\n    return a\n\n", "NEW") == []
+
+    def test_blank_lines_do_not_count(self) -> None:
+        content = "def f():\n    a = 1\n\n    b = 2\n    return a\n"
+        assert (
+            _replace(content, "def f():\n    a = 1\n    b = 2\n    return a", "NEW")
+            == "NEW\n"
+        )
+
+
+class TestBlankLinesAroundOldString:
+    """A blank first line was the only thing compared at the start of a block."""
+
+    CONTENT = "a = 1\n\n\ndef load(path):\n    data = read(path)\n    return data\n\n\nx = 1\n"
+
+    @pytest.mark.parametrize("blank_lines", ["\n", "\n\n", "  \n"])
+    @pytest.mark.parametrize("first_line", ["def other(a, b, c):", "SECRET = save()"])
+    def test_unrelated_line_is_kept(self, blank_lines: str, first_line: str) -> None:
+        """The line in place of the first one was deleted."""
+        content = "a = 1\n\n\nSECRET = load()\n\n\ndef f():\n    x\n"
+        old = f"{blank_lines}{first_line}\n\ndef f():\n"
+        assert _replace(content, old, f"{blank_lines}def f(a):\n") == []
+
+    @pytest.mark.parametrize(
+        "old", ["\ndef store(p):\n    data = 1\n    return data", "\n}\n  b\n  c\nend"]
+    )
+    def test_first_line_has_to_be_there(self, old: str) -> None:
+        """Without it, the block would start with the second line."""
+        content = "x\n\n    data = 1\n    return data\n\n  b\n  c\nend\n"
+        assert _replace(content, old, "NEW") == []
+
+    def test_similar_block(self) -> None:
+        """Only the first line tells it from the one that old_string means."""
+        old = "\ndef load_all(paths):\n    data = read(path)\n    return data"
+        assert _replace(self.CONTENT, old, "NEW") == []
+
+    @pytest.mark.parametrize("count", [1, 2, 3])
+    @pytest.mark.parametrize("typo", ["def laod(path):", "def load(path)", "dta = "])
+    def test_typo(self, count: int, typo: str) -> None:
+        """Each of the two blank lines in the file counted as a place."""
+        blank_lines = "\n" * count
+        old = f"{blank_lines}def load(path):\n    data = read(path)\n    return data\n"
+        if typo.startswith("def"):
+            old = old.replace("def load(path):", typo)
+        else:
+            old = old.replace("data = ", typo)
+        result = replace_content(self.CONTENT, old, f"{blank_lines}NEW")
+        assert result.strategy == "block_anchor"
+        assert result.content.startswith("a = 1\n" + "\n" * max(count, 2) + "NEW\n")
+
+    @pytest.mark.parametrize("kwargs", [{"replace_all": True}, {"line_hint": 9}])
+    def test_same_block_with_fewer_blank_lines(self, kwargs: dict[str, Any]) -> None:
+        """The second one was also found within the first one."""
+        block = "def f():\n    x = 1\n    return x\n"
+        content = f"a\n\n\n{block}b\n\n{block}"
+        old = "\n\ndef f():\n    x = 2\n    return x"
+        expected = {
+            "replace_all": "a\n\n\nNEW\nb\n\n\nNEW\n",
+            "line_hint": f"a\n\n\n{block}b\n\n\nNEW\n",
+        }
+        assert (
+            _replace(content, old, "\n\nNEW", **kwargs) == expected[next(iter(kwargs))]
+        )
+
+    @pytest.mark.parametrize("before", ["\n", "\n\n"])
+    @pytest.mark.parametrize("after", ["", "\n", "\n\n"])
+    def test_other_whitespace(self, before: str, after: str) -> None:
+        """Blank lines around the text took the place of the one that is missing in it."""
+        content = f"x\n{before}foo(a, b)\nbar\n{after}y\n"
+        expected = f"x\n{before}NEW\n{after}y\n"
+        assert _replace(content, "foo( a, b )\n\nbar", "NEW") == expected
+        assert _replace(content, "\nfoo( a, b )\nbar", "\nNEW") == expected
+
+    def test_blank_line_instead_of_a_brace(self) -> None:
+        """It counted as a line with a typo: the brace was deleted."""
+        content = "a {\n  b\n}\n  c\n  d\n  e\nend\n"
+        assert _replace(content, "a {\n  b\n\n  c\n  d\n  e\nend\n", "NEW") == []
+
+
+class TestBlankOldString:
+    """Blank text was trimmed to an empty one, which matches everywhere."""
+
+    @pytest.mark.parametrize("content", ["abc\ndef\n", "äbc\n", "a\n\nb\n"])
+    @pytest.mark.parametrize("kwargs", [{}, {"replace_all": True}, {"line_hint": 2}])
+    def test_not_found(self, content: str, kwargs: dict[str, Any]) -> None:
+        assert _replace(content, "\t", "    ", **kwargs) == []
+
+    def test_exact_match(self) -> None:
+        assert (
+            _replace("\tabc\n\tdef\n", "\t", "  ", replace_all=True) == "  abc\n  def\n"
+        )
+        assert _replace("a\n\n\nb\n", "\n\n\n", "\n") == "a\nb\n"
 
 
 class TestTryReplaceContent:
