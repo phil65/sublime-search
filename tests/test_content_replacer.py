@@ -10,6 +10,8 @@ These tests verify the improvements outlined in IMPROVEMENTS.md:
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from sublime_search import (
     RetryableError,
@@ -207,6 +209,106 @@ class TestReplaceContentBasic:
         assert result.error_type == "not_found"
         assert result.closest_match is not None
         assert result.closest_match.similarity > 0.8
+
+
+def _replace(content: str, old: str, new: str, **kwargs: Any) -> list[int] | str:
+    """The new content, or the lines of the matches (none if there is no match)."""
+    result = try_replace_content(content, old, new, **kwargs)
+    if result.result:
+        return result.result.content
+    assert result.retryable
+    return result.locations or []
+
+
+class TestAmbiguousMatches:
+    """Several matches are an error without `line_hint` or `replace_all`."""
+
+    def test_exact_matches_with_other_indentation(self) -> None:
+        """The second one was replaced, as a whole line it is unique."""
+        content = "def a():\n    return None\n\nif b:\n        return None\n"
+        assert _replace(content, "return None", "return 1") == [2, 5]
+        expected = "def a():\n    return None\n\nif b:\n        return 1\n"
+        assert _replace(content, "return None", "return 1", line_hint=5) == expected
+
+    def test_part_of_a_line_and_whole_line(self) -> None:
+        assert _replace("x = 1\nx = 10\n", "x = 1", "x = 2") == [1, 2]
+
+    def test_matches_that_differ_in_whitespace(self) -> None:
+        """The first one was replaced, also with a hint, and only that with replace_all."""
+        content = "if a:\n    x = 1\n    y = 2\nif b:\n        x = 1\n        y = 2\n"
+        old, new = "x = 1\ny = 2", "z"
+        assert _replace(content, old, new) == [2, 5]
+        expected = "if a:\n    x = 1\n    y = 2\nif b:\nz\n"
+        assert _replace(content, old, new, line_hint=6) == expected
+        assert _replace(content, old, new, replace_all=True) == "if a:\nz\nif b:\nz\n"
+
+    def test_overlapping_matches(self) -> None:
+        assert _replace("  x\nx\n  x\n", "x \nx ", "y") == [1, 2]
+        assert _replace("  x\nx\n  x\n", "x \nx ", "y", replace_all=True) == "y\n  x\n"
+
+    def test_similar_blocks(self) -> None:
+        """The first of the equally similar blocks was replaced."""
+        content = "f(\n  a = 11\n)\nf(\n  a = 12\n)\n"
+        old = "f(\n  a = 19\n)"
+        assert _replace(content, old, "NEW") == [1, 4]
+        assert _replace(content, old, "NEW", line_hint=5) == "f(\n  a = 11\n)\nNEW\n"
+        # they are not the same: one text can't replace both
+        assert _replace(content, old, "NEW", replace_all=True) == [1, 4]
+        assert _replace(content, old, "NEW", replace_all=True, line_hint=5) == [1, 4]
+        content = "f(\n  a = 11\n)\n  f(\n    a = 11\n  )\n"
+        assert _replace(content, old, "NEW", replace_all=True) == "NEW\nNEW\n"
+
+    def test_second_block_does_not_lower_the_threshold(self) -> None:
+        old = "start\n  abczzzzzzz\nend"
+        assert _replace("start\n  abcdefghij\nend\n", old, "NEW") == []
+        content = "start\n  aaaaaaaaaa\nend\nstart\n  abcdefghij\nend\n"
+        assert _replace(content, old, "NEW") == []
+
+
+class TestBlockLength:
+    """A block between two matching lines must not be much longer or shorter than old_string."""
+
+    def test_typo_in_a_block_with_an_inner_brace(self) -> None:
+        """The first `}` counted as the end: the rest of the function stayed behind."""
+        content = "fn f() {\n    if a {\n        x();\n    }\n    y(1);\n    z();\n}\n"
+        old, new = content.replace("y(1)", "y(2)").strip(), "fn f() {}"
+        assert _replace(content, old, new) == "fn f() {}\n"
+
+    def test_lines_that_old_string_leaves_out_are_kept(self) -> None:
+        """They were deleted."""
+        steps = "".join(f"    step_{i}()\n" for i in range(20))
+        content = f"def load(p):\n    data = read(p)\n{steps}    return data\n"
+        old = "def load(p):\n    data = read_all(p)\n    return data"
+        assert _replace(content, old, "NEW") == []
+        content = "def f():\n    a = 1\n    b = 2\n    c = 3\n    return a\n"
+        assert _replace(content, content.replace("    b = 2\n", ""), "NEW") == []
+
+    def test_two_lines_and_an_empty_one(self) -> None:
+        """Nothing was compared: everything between them was replaced."""
+        content = "def f():\n    a = 1\n    b = 2\n    return a\n"
+        assert _replace(content, "def f():\n    return a\n\n", "NEW") == []
+
+    def test_blank_lines_do_not_count(self) -> None:
+        content = "def f():\n    a = 1\n\n    b = 2\n    return a\n"
+        assert (
+            _replace(content, "def f():\n    a = 1\n    b = 2\n    return a", "NEW")
+            == "NEW\n"
+        )
+
+
+class TestBlankOldString:
+    """Blank text was trimmed to an empty one, which matches everywhere."""
+
+    @pytest.mark.parametrize("content", ["abc\ndef\n", "äbc\n", "a\n\nb\n"])
+    @pytest.mark.parametrize("kwargs", [{}, {"replace_all": True}, {"line_hint": 2}])
+    def test_not_found(self, content: str, kwargs: dict[str, Any]) -> None:
+        assert _replace(content, "\t", "    ", **kwargs) == []
+
+    def test_exact_match(self) -> None:
+        assert (
+            _replace("\tabc\n\tdef\n", "\t", "  ", replace_all=True) == "  abc\n  def\n"
+        )
+        assert _replace("a\n\n\nb\n", "\n\n\n", "\n") == "a\nb\n"
 
 
 class TestTryReplaceContent:
