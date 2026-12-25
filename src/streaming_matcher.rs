@@ -39,7 +39,7 @@ pub struct StreamingFuzzyMatcher {
     total_len: usize,
     /// Accumulated query lines
     query_lines: Vec<String>,
-    /// Optional line hint for disambiguation
+    /// Optional line hint (1-based) for disambiguation
     line_hint: Option<u32>,
     /// Buffer for incomplete line being received
     incomplete_line: String,
@@ -103,7 +103,7 @@ impl StreamingFuzzyMatcher {
     ///
     /// # Arguments
     /// * `chunk` - Text chunk to add to the query
-    /// * `line_hint` - Optional line number hint for match selection
+    /// * `line_hint` - Optional line number hint (1-based) for match selection
     ///
     /// # Returns
     /// `Some(range)` if a match has been found, `None` otherwise
@@ -283,7 +283,7 @@ impl StreamingFuzzyMatcher {
         let mut best_distance = u32::MAX;
 
         for range in &self.matches {
-            let start_line = self.offset_to_line(range.start) as u32;
+            let start_line = self.offset_to_line(range.start) as u32 + 1;
             let distance = start_line.abs_diff(line_hint);
 
             if distance <= LINE_HINT_TOLERANCE && distance < best_distance {
@@ -331,8 +331,10 @@ fn fuzzy_eq(left: &str, right: &str) -> bool {
         return false;
     }
 
-    let max_len = cmp::max(left.len(), right.len());
-    let min_levenshtein = left.len().abs_diff(right.len());
+    // Levenshtein counts chars: compare with char lengths, not byte lengths.
+    let (left_len, right_len) = (left.chars().count(), right.chars().count());
+    let max_len = cmp::max(left_len, right_len);
+    let min_levenshtein = left_len.abs_diff(right_len);
     let min_normalized_similarity = 1.0 - (min_levenshtein as f64 / max_len as f64);
 
     // Early exit if strings can't possibly be similar enough
@@ -524,6 +526,25 @@ mod tests {
         assert_eq!(levenshtein_distance("abc", "abc"), 0);
         assert_eq!(levenshtein_distance("abc", "abd"), 1);
         assert_eq!(levenshtein_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn test_fuzzy_eq_counts_chars() {
+        // 80 % equal
+        assert!(fuzzy_eq("aaaaaaaaaa", "aaaaaaaabb"));
+        assert!(fuzzy_eq("aaaaaaaaaa", "aaaaaaaa漢字"));
+        assert!(fuzzy_eq("一二三四五六七八九十", "一二三四五六七八丑寅"));
+        // 40 %, 70 %
+        assert!(!fuzzy_eq("一二三四五六七八九十", "一二三四子丑寅甲乙丙"));
+        assert!(!fuzzy_eq("абвгдежзик", "абвгдежxyz"));
+    }
+
+    #[test]
+    fn test_line_hint_is_one_based() {
+        for (hint, start) in [(1, 0), (2, 2), (3, 4)] {
+            let mut matcher = StreamingFuzzyMatcher::new("x\nx\nx\ny\n");
+            assert_eq!(matcher.push("x\n", Some(hint)), Some(start..start + 1));
+        }
     }
 
     #[test]
