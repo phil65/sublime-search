@@ -8,6 +8,8 @@
 use std::cmp;
 use std::ops::Range;
 
+use crate::content_replacer::levenshtein_distance;
+
 const REPLACEMENT_COST: u32 = 1;
 const INSERTION_COST: u32 = 3;
 const DELETION_COST: u32 = 10;
@@ -344,45 +346,6 @@ fn fuzzy_eq(left: &str, right: &str) -> bool {
     let normalized_similarity = 1.0 - (distance as f64 / max_len as f64);
 
     normalized_similarity >= FUZZY_THRESHOLD
-}
-
-/// Calculate Levenshtein distance between two strings.
-fn levenshtein_distance(s1: &str, s2: &str) -> usize {
-    let s1_chars: Vec<char> = s1.chars().collect();
-    let s2_chars: Vec<char> = s2.chars().collect();
-
-    let len1 = s1_chars.len();
-    let len2 = s2_chars.len();
-
-    if len1 == 0 {
-        return len2;
-    }
-    if len2 == 0 {
-        return len1;
-    }
-
-    // Use two rows instead of full matrix for space efficiency
-    let mut prev_row: Vec<usize> = (0..=len2).collect();
-    let mut curr_row: Vec<usize> = vec![0; len2 + 1];
-
-    for (i, c1) in s1_chars.iter().enumerate() {
-        curr_row[0] = i + 1;
-
-        for (j, c2) in s2_chars.iter().enumerate() {
-            let cost = if c1 == c2 { 0 } else { 1 };
-            curr_row[j + 1] = cmp::min(
-                cmp::min(
-                    prev_row[j + 1] + 1, // deletion
-                    curr_row[j] + 1,     // insertion
-                ),
-                prev_row[j] + cost, // substitution
-            );
-        }
-
-        std::mem::swap(&mut prev_row, &mut curr_row);
-    }
-
-    prev_row[len2]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
