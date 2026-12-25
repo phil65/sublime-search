@@ -56,7 +56,11 @@ pub enum ApplyDiffError {
     /// No diff hunks found in the input.
     NoHunksFound,
     /// No hunks could be applied.
-    NoHunksApplied { message: String },
+    NoHunksApplied {
+        message: String,
+        /// Results for each hunk.
+        hunk_results: Vec<HunkResult>,
+    },
 }
 
 /// The text before a diff, and the one after it.
@@ -431,13 +435,7 @@ pub fn apply_diff_hunks(
     let all_applied = applied_count == total_count;
 
     if applied_count == 0 {
-        let message = format!(
-            "None of the {} diff hunks could be applied. \
-             The context lines don't match the current file content. \
-             Please read the file again and provide accurate diff context.",
-            total_count
-        );
-        return Err(ApplyDiffError::NoHunksApplied { message });
+        return Err(no_hunks_applied(hunk_results));
     }
 
     // Return success even for partial application - let caller decide how to handle
@@ -448,6 +446,26 @@ pub fn apply_diff_hunks(
         hunk_results,
         all_applied,
     })
+}
+
+fn no_hunks_applied(hunk_results: Vec<HunkResult>) -> ApplyDiffError {
+    // The first line of an error is the reason, the others are details
+    let reasons: String = hunk_results
+        .iter()
+        .filter_map(|result| result.error.as_ref()?.lines().next())
+        .enumerate()
+        .map(|(i, reason)| format!("Hunk {}: {}\n", i + 1, reason))
+        .collect();
+    let message = format!(
+        "None of the {} diff hunks could be applied.\n{}\
+         Please read the file again and provide accurate diff context.",
+        hunk_results.len(),
+        reasons
+    );
+    ApplyDiffError::NoHunksApplied {
+        message,
+        hunk_results,
+    }
 }
 
 /// Apply diff hunks with line hint for disambiguation.
@@ -533,13 +551,7 @@ pub fn apply_diff_hunks_with_hint(
     let all_applied = applied_count == total_count;
 
     if applied_count == 0 {
-        let message = format!(
-            "None of the {} diff hunks could be applied. \
-             The context lines don't match the current file content. \
-             Please read the file again and provide accurate diff context.",
-            total_count
-        );
-        return Err(ApplyDiffError::NoHunksApplied { message });
+        return Err(no_hunks_applied(hunk_results));
     }
 
     Ok(ApplyDiffResult {

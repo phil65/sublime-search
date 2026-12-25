@@ -1236,11 +1236,9 @@ pub fn trim_diff(diff_text: &str) -> String {
             if is_content(i) {
                 let prefix = &line[..1];
                 let content = &line[1..];
-                if content.len() >= min_indent {
-                    format!("{}{}", prefix, &content[min_indent..])
-                } else {
-                    line.to_string()
-                }
+                // A blank line may have less indentation than the others
+                let indent = min_indent.min(ascii_indent(content));
+                format!("{}{}", prefix, &content[indent..])
             } else {
                 line.to_string()
             }
@@ -1296,8 +1294,8 @@ fn create_unified_diff(text1: &str, text2: &str) -> String {
 
     // Truncate if too long
     const MAX_CHARS: usize = 2000;
-    if diff.len() > MAX_CHARS {
-        diff.truncate(MAX_CHARS);
+    if let Some((index, _)) = diff.char_indices().nth(MAX_CHARS) {
+        diff.truncate(index);
         diff.push_str("\n...(diff truncated)");
     }
 
@@ -2149,6 +2147,7 @@ def other_function():
     fn test_trim_diff_unicode_whitespace_indent() {
         assert_eq!(trim_diff("+  a\n+\u{3000}b"), "+  a\n+\u{3000}b");
         assert_eq!(trim_diff("+\t\ta\n+\t\u{a0}b"), "+\ta\n+\u{a0}b");
+        assert_eq!(trim_diff("+\ta\n+\u{a0}"), "+a\n+\u{a0}");
     }
 
     #[test]

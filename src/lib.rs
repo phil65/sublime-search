@@ -854,7 +854,7 @@ fn apply_diff_hunks(
             Err(PyValueError::new_err("No diff hunks found in input"))
         }
         // NoHunksApplied is retryable - agent should re-read and provide accurate diff
-        Err(diff_parser::ApplyDiffError::NoHunksApplied { message }) => {
+        Err(diff_parser::ApplyDiffError::NoHunksApplied { message, .. }) => {
             Err(RetryableError::new_err(message))
         }
     }
@@ -893,7 +893,7 @@ fn apply_diff_hunks_with_hint(
             Err(PyValueError::new_err("No diff hunks found in input"))
         }
         // NoHunksApplied is retryable - agent should re-read and provide accurate diff
-        Err(diff_parser::ApplyDiffError::NoHunksApplied { message }) => {
+        Err(diff_parser::ApplyDiffError::NoHunksApplied { message, .. }) => {
             Err(RetryableError::new_err(message))
         }
     }
@@ -908,7 +908,7 @@ fn apply_diff_hunks_with_hint(
 ///     content: The original file content
 ///     diff_text: The diff text containing hunks to apply
 ///     replace_all: Whether to replace all occurrences (default: False)
-///     line_hint: Optional line number hint for disambiguation
+///     line_hint: Optional line number hint for disambiguation, not used with replace_all
 ///
 /// Returns:
 ///     ApplyDiffResult with success info, or None if no hunks found.
@@ -922,7 +922,7 @@ fn try_apply_diff_hunks(
     line_hint: Option<u32>,
 ) -> PyResult<Option<PyApplyDiffResult>> {
     detached(py, || {
-        let result = if line_hint.is_some() {
+        let result = if line_hint.is_some() && !replace_all {
             diff_parser::apply_diff_hunks_with_hint(content, diff_text, line_hint)
         } else {
             diff_parser::apply_diff_hunks(content, diff_text, replace_all)
@@ -931,13 +931,13 @@ fn try_apply_diff_hunks(
         match result {
             Ok(r) => Some(PyApplyDiffResult::from(r)),
             Err(diff_parser::ApplyDiffError::NoHunksFound) => None,
-            Err(diff_parser::ApplyDiffError::NoHunksApplied { .. }) => {
+            Err(diff_parser::ApplyDiffError::NoHunksApplied { hunk_results, .. }) => {
                 // Return a result with 0 applied for inspection
                 Some(PyApplyDiffResult {
                     content: content.to_string(),
                     applied_count: 0,
-                    total_count: diff_parser::parse_locationless_diff(diff_text).len(),
-                    hunk_results: Vec::new(),
+                    total_count: hunk_results.len(),
+                    hunk_results: hunk_results.into_iter().map(PyHunkResult::from).collect(),
                     all_applied: false,
                 })
             }

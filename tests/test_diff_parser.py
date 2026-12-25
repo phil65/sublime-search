@@ -500,6 +500,33 @@ class TestTryApplyDiffHunks:
         assert result.total_count == 1
         assert not result.all_applied
 
+    def test_hunk_results_if_no_hunk_was_applied(self) -> None:
+        """They were empty."""
+        content, diff = "a\nb\nb\n", " ctx\n-old\n+new\n\n-b\n+c\n\n+d"
+        result = try_apply_diff_hunks(content, diff)
+
+        assert result is not None
+        assert (result.applied_count, result.total_count) == (0, 3)
+        reasons = [(hunk.error or "").splitlines()[0] for hunk in result.hunk_results]
+        assert reasons == [
+            "Search text not found in file.",
+            "Pattern found at multiple locations (lines: 2, 3).",
+            "Pure insertion hunk (no context) - skipped",
+        ]
+        # the exception names them as well
+        with pytest.raises(RetryableError) as exc_info:
+            apply_diff_hunks(content, diff)
+        assert str(exc_info.value).splitlines()[1:-1] == [
+            f"Hunk {i}: {reason}" for i, reason in enumerate(reasons, 1)
+        ]
+
+    def test_replace_all_with_line_hint(self) -> None:
+        """Only the closest match was replaced."""
+        result = try_apply_diff_hunks("a\nb\na\n", "-a\n+A", replace_all=True, line_hint=3)
+
+        assert result is not None
+        assert result.content == "A\nb\nA\n"
+
     def test_returns_result_for_success(self) -> None:
         result = try_apply_diff_hunks("ctx\nold", " ctx\n-old\n+new")
 
