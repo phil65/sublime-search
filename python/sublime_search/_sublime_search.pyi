@@ -230,7 +230,7 @@ class TryReplaceResult:
 
     @property
     def error_type(self) -> str | None:
-        """Error type: 'not_found', 'multiple_matches', 'no_change' or 'internal_error'."""
+        """Error type: 'not_found', 'multiple_matches', 'no_change', 'invalid_text' or 'internal_error'."""
         ...
 
     @property

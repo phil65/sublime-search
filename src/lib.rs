@@ -1,5 +1,6 @@
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyString;
 use std::cmp::max;
 use std::ops::Range;
 
@@ -42,6 +43,35 @@ fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
     } else {
         "panic".to_string()
     }
+}
+
+/// A line number (1-based). Any integer will do, as models make them up: one outside of the file
+/// means its first or last line.
+#[derive(Clone, Copy)]
+struct LineHint(u32);
+
+impl FromPyObject<'_, '_> for LineHint {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
+        let line = match obj.extract::<i64>() {
+            Err(err) if err.is_instance_of::<PyOverflowError>(obj.py()) => {
+                if obj.lt(0)? {
+                    i64::MIN
+                } else {
+                    i64::MAX
+                }
+            }
+            result => result?,
+        };
+        Ok(Self(line.clamp(1, u32::MAX.into()) as u32))
+    }
+}
+
+/// The text of an argument, or why it can't be used: Python strings may have single surrogates.
+fn valid_text<'a>(name: &str, text: &'a Bound<'_, PyString>) -> Result<&'a str, String> {
+    text.to_str()
+        .map_err(|err| format!("{name} is not valid Unicode text: {}", err.value(text.py())))
 }
 
 #[pyfunction]
@@ -171,30 +201,39 @@ fn fuzzy_match(
 }
 
 #[pyfunction]
-fn get_best_matches(
-    py: Python<'_>,
+fn get_best_matches<'py>(
+    py: Python<'py>,
     search_string: &str,
-    candidates: Vec<String>,
-) -> PyResult<Vec<(String, i32)>> {
+    candidates: Vec<Bound<'py, PyString>>,
+) -> PyResult<Vec<(Bound<'py, PyString>, i32)>> {
     // Special case for empty search string
     if search_string.is_empty() {
         return Ok(Vec::new()); // Return empty results for empty search string
     }
 
-    detached(py, || {
+    // File names that couldn't be decoded have single surrogates, which match nothing
+    let texts: Vec<_> = candidates
+        .iter()
+        .map(|candidate| candidate.to_string_lossy())
+        .collect();
+    let results = detached(py, || {
         let mut results = Vec::new();
 
-        for candidate in candidates {
-            let (matched, score) = fuzzy_match(search_string, &candidate, 5, 10, 10, -3, -9, -1);
+        for (index, text) in texts.iter().enumerate() {
+            let (matched, score) = fuzzy_match(search_string, text, 5, 10, 10, -3, -9, -1);
             if matched {
-                results.push((candidate, score));
+                results.push((index, score));
             }
         }
 
         // Sort by score in descending order
         results.sort_by(|a, b| b.1.cmp(&a.1));
         results
-    })
+    })?;
+    Ok(results
+        .into_iter()
+        .map(|(index, score)| (candidates[index].clone(), score))
+        .collect())
 }
 
 #[pyfunction]
@@ -302,8 +341,10 @@ impl PyStreamingFuzzyMatcher {
     /// Returns:
     ///     MatchRange if a match has been found, None otherwise
     #[pyo3(signature = (chunk, line_hint=None))]
-    fn push(&mut self, chunk: &str, line_hint: Option<u32>) -> Option<MatchRange> {
-        self.inner.push(chunk, line_hint).map(MatchRange::from)
+    fn push(&mut self, chunk: &str, line_hint: Option<LineHint>) -> Option<MatchRange> {
+        self.inner
+            .push(chunk, line_hint.map(|hint| hint.0))
+            .map(MatchRange::from)
     }
 
     /// Finish processing and return all final matches.
@@ -476,10 +517,16 @@ fn replace_content(
     old_string: &str,
     new_string: &str,
     replace_all: bool,
-    line_hint: Option<u32>,
+    line_hint: Option<LineHint>,
 ) -> PyResult<ReplaceResult> {
     match detached(py, || {
-        content_replacer::replace_content(content, old_string, new_string, replace_all, line_hint)
+        content_replacer::replace_content(
+            content,
+            old_string,
+            new_string,
+            replace_all,
+            line_hint.map(|hint| hint.0),
+        )
     })? {
         Ok(result) => Ok(result.into()),
         // NoChange is a programming error - use ValueError
@@ -571,36 +618,52 @@ impl TryReplaceResult {
 ///     - success: bool
 ///     - result: ReplaceResult if success, None otherwise
 ///     - error: Error message if failed, None otherwise
-///     - error_type: "not_found", "multiple_matches", "no_change" or "internal_error"
+///     - error_type: "not_found", "multiple_matches", "no_change", "invalid_text" (a string has
+///       single surrogates) or "internal_error"
 ///     - closest_match: FuzzyMatchInfo if a close match was found
 ///     - locations: List of line numbers if multiple matches found
 #[pyfunction]
 #[pyo3(signature = (content, old_string, new_string, replace_all=false, line_hint=None))]
 fn try_replace_content(
     py: Python<'_>,
-    content: &str,
-    old_string: &str,
-    new_string: &str,
+    content: &Bound<'_, PyString>,
+    old_string: &Bound<'_, PyString>,
+    new_string: &Bound<'_, PyString>,
     replace_all: bool,
-    line_hint: Option<u32>,
+    line_hint: Option<LineHint>,
 ) -> TryReplaceResult {
+    let failure = |error: String, error_type: &str, retryable: bool| TryReplaceResult {
+        success: false,
+        result: None,
+        error: Some(error),
+        error_type: Some(error_type.to_string()),
+        closest_match: None,
+        locations: None,
+        retryable,
+    };
+    let content = match valid_text("content", content) {
+        Ok(content) => content,
+        Err(error) => return failure(error, "invalid_text", false),
+    };
+    let old_string = valid_text("old_string", old_string);
+    let new_string = valid_text("new_string", new_string);
+    let (old_string, new_string) = match (old_string, new_string) {
+        (Ok(old_string), Ok(new_string)) => (old_string, new_string),
+        (Err(error), _) | (_, Err(error)) => return failure(error, "invalid_text", true),
+    };
     let outcome = detached(py, || {
-        content_replacer::replace_content(content, old_string, new_string, replace_all, line_hint)
+        content_replacer::replace_content(
+            content,
+            old_string,
+            new_string,
+            replace_all,
+            line_hint.map(|hint| hint.0),
+        )
     });
     let outcome = match outcome {
         Ok(outcome) => outcome,
         // Never raises: an internal error is reported like the other failures.
-        Err(err) => {
-            return TryReplaceResult {
-                success: false,
-                result: None,
-                error: Some(err.to_string()),
-                error_type: Some("internal_error".to_string()),
-                closest_match: None,
-                locations: None,
-                retryable: false,
-            }
-        }
+        Err(err) => return failure(err.to_string(), "internal_error", false),
     };
     match outcome {
         Ok(result) => TryReplaceResult {
@@ -743,11 +806,10 @@ impl From<diff_parser::HunkResult> for PyHunkResult {
 }
 
 /// Result of applying all diff hunks.
-#[pyclass(name = "ApplyDiffResult", from_py_object)]
-#[derive(Clone)]
+#[pyclass(name = "ApplyDiffResult")]
 struct PyApplyDiffResult {
     #[pyo3(get)]
-    content: String,
+    content: Py<PyString>,
     #[pyo3(get)]
     applied_count: usize,
     #[pyo3(get)]
@@ -772,14 +834,25 @@ impl PyApplyDiffResult {
     }
 }
 
-impl From<diff_parser::ApplyDiffResult> for PyApplyDiffResult {
-    fn from(r: diff_parser::ApplyDiffResult) -> Self {
+impl PyApplyDiffResult {
+    fn new(py: Python<'_>, r: diff_parser::ApplyDiffResult) -> Self {
         PyApplyDiffResult {
-            content: r.content,
+            content: PyString::new(py, &r.content).unbind(),
             applied_count: r.applied_count,
             total_count: r.total_count,
             hunk_results: r.hunk_results.into_iter().map(PyHunkResult::from).collect(),
             all_applied: r.all_applied,
+        }
+    }
+
+    /// The result if no hunk was applied, with the unchanged `content`.
+    fn unchanged(content: &Bound<'_, PyString>, hunk_results: Vec<PyHunkResult>) -> Self {
+        PyApplyDiffResult {
+            content: content.clone().unbind(),
+            applied_count: 0,
+            total_count: hunk_results.len(),
+            hunk_results,
+            all_applied: false,
         }
     }
 }
@@ -848,7 +921,7 @@ fn apply_diff_hunks(
     match detached(py, || {
         diff_parser::apply_diff_hunks(content, diff_text, replace_all)
     })? {
-        Ok(result) => Ok(PyApplyDiffResult::from(result)),
+        Ok(result) => Ok(PyApplyDiffResult::new(py, result)),
         // NoHunksFound is a format error - use ValueError
         Err(diff_parser::ApplyDiffError::NoHunksFound) => {
             Err(PyValueError::new_err("No diff hunks found in input"))
@@ -882,12 +955,12 @@ fn apply_diff_hunks_with_hint(
     py: Python<'_>,
     content: &str,
     diff_text: &str,
-    line_hint: Option<u32>,
+    line_hint: Option<LineHint>,
 ) -> PyResult<PyApplyDiffResult> {
     match detached(py, || {
-        diff_parser::apply_diff_hunks_with_hint(content, diff_text, line_hint)
+        diff_parser::apply_diff_hunks_with_hint(content, diff_text, line_hint.map(|hint| hint.0))
     })? {
-        Ok(result) => Ok(PyApplyDiffResult::from(result)),
+        Ok(result) => Ok(PyApplyDiffResult::new(py, result)),
         // NoHunksFound is a format error - use ValueError
         Err(diff_parser::ApplyDiffError::NoHunksFound) => {
             Err(PyValueError::new_err("No diff hunks found in input"))
@@ -916,31 +989,44 @@ fn apply_diff_hunks_with_hint(
 #[pyo3(signature = (content, diff_text, replace_all=false, line_hint=None))]
 fn try_apply_diff_hunks(
     py: Python<'_>,
-    content: &str,
-    diff_text: &str,
+    content: &Bound<'_, PyString>,
+    diff_text: &Bound<'_, PyString>,
     replace_all: bool,
-    line_hint: Option<u32>,
+    line_hint: Option<LineHint>,
 ) -> PyResult<Option<PyApplyDiffResult>> {
-    detached(py, || {
-        let result = if line_hint.is_some() && !replace_all {
-            diff_parser::apply_diff_hunks_with_hint(content, diff_text, line_hint)
+    let texts = valid_text("content", content)
+        .and_then(|text| Ok((text, valid_text("diff_text", diff_text)?)));
+    let (text, diff) = match texts {
+        Ok(texts) => texts,
+        Err(error) => {
+            let hunks = diff_parser::parse_locationless_diff(&diff_text.to_string_lossy());
+            let failed = PyHunkResult {
+                success: false,
+                strategy: None,
+                error: Some(error),
+                start_line: None,
+                end_line: None,
+            };
+            let results = vec![failed; hunks.len()];
+            return Ok(
+                (!results.is_empty()).then(|| PyApplyDiffResult::unchanged(content, results))
+            );
+        }
+    };
+    let result = detached(py, || {
+        if line_hint.is_some() && !replace_all {
+            diff_parser::apply_diff_hunks_with_hint(text, diff, line_hint.map(|hint| hint.0))
         } else {
-            diff_parser::apply_diff_hunks(content, diff_text, replace_all)
-        };
-
-        match result {
-            Ok(r) => Some(PyApplyDiffResult::from(r)),
-            Err(diff_parser::ApplyDiffError::NoHunksFound) => None,
-            Err(diff_parser::ApplyDiffError::NoHunksApplied { hunk_results, .. }) => {
-                // Return a result with 0 applied for inspection
-                Some(PyApplyDiffResult {
-                    content: content.to_string(),
-                    applied_count: 0,
-                    total_count: hunk_results.len(),
-                    hunk_results: hunk_results.into_iter().map(PyHunkResult::from).collect(),
-                    all_applied: false,
-                })
-            }
+            diff_parser::apply_diff_hunks(text, diff, replace_all)
+        }
+    })?;
+    Ok(match result {
+        Ok(result) => Some(PyApplyDiffResult::new(py, result)),
+        Err(diff_parser::ApplyDiffError::NoHunksFound) => None,
+        // Return a result with 0 applied for inspection
+        Err(diff_parser::ApplyDiffError::NoHunksApplied { hunk_results, .. }) => {
+            let results = hunk_results.into_iter().map(PyHunkResult::from).collect();
+            Some(PyApplyDiffResult::unchanged(content, results))
         }
     })
 }

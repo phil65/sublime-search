@@ -30,7 +30,7 @@ The attributes are read-only.
 |---|---|
 | `success` | also the truth value of the object |
 | `result` | the `ReplaceResult`, or `None` |
-| `error`, `error_type` | the message, and `"not_found"`, `"multiple_matches"`, `"no_change"` or `"internal_error"` |
+| `error`, `error_type` | the message, and `"not_found"`, `"multiple_matches"`, `"no_change"`, `"invalid_text"` (a string with single surrogates) or `"internal_error"` |
 | `retryable` | true for `"not_found"` and `"multiple_matches"` |
 | `closest_match` | for `"not_found"`: a `FuzzyMatchInfo` if something similar exists |
 | `locations` | for `"multiple_matches"`: the line numbers |

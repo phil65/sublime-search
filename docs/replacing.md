@@ -30,4 +30,4 @@ unless one of them is clearly the most similar. `replace_all=True` replaces them
 - If `old_string` ends with a line break, but was found with another indentation, its line break is replaced only
   if `new_string` ends with one too (or is empty), so that two lines are never joined.
 - With `replace_all=True`, `start_line` and `end_line` are those of the first occurrence.
-- Line numbers start at 1.
+- Line numbers start at 1. A `line_hint` outside of the file means its first or last line.
