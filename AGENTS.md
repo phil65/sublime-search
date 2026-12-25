@@ -22,7 +22,7 @@ src/content_replacer.rs    replace_content(): 8 replacer strategies tried in ord
                            indentation_flexible, escape_normalized, trimmed_boundary,
                            context_aware), fuzzy "closest match" diagnostics, trim_diff
 src/diff_parser.rs         parse_locationless_diff(), apply_diff_hunks(_with_hint):
-                           each hunk is applied via content_replacer::replace_content
+                           each hunk is applied via content_replacer::replace_hunk
 src/streaming_matcher.rs   StreamingFuzzyMatcher: line-based edit-distance search matrix,
                            incremental push()/finish(), line-hint selection
 python/sublime_search/__init__.py          re-exports; thin Python wrappers (with
