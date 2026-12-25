@@ -283,6 +283,17 @@ class TestBlockLength:
         content = "def f():\n    a = 1\n    b = 2\n    c = 3\n    return a\n"
         assert _replace(content, content.replace("    b = 2\n", ""), "NEW") == []
 
+    @pytest.mark.parametrize("count", [1, 3, 10])
+    def test_line_that_old_string_does_not_know_is_kept(self, count: int) -> None:
+        """If most lines were the same, one that had changed in the file was overwritten."""
+        same = "".join(f"    step_{i}()\n" for i in range(count))
+        content = f"def f():\n{same}    timeout = 30  # raised for the slow host\n    return 1\n"
+        old = f"def f():\n{same}    log.debug('start')\n    return 1"
+        assert _replace(content, old, "NEW") == []
+        # a typo or a few different words are fine
+        old = f"def f():\n{same}    timeout = 30  # raised for slow hosts\n    return 1"
+        assert _replace(content, old, "NEW") == "NEW\n"
+
     def test_two_lines_and_an_empty_one(self) -> None:
         """Nothing was compared: everything between them was replaced."""
         content = "def f():\n    a = 1\n    b = 2\n    return a\n"

@@ -13,8 +13,8 @@ unless one of them is clearly the most similar. `replace_all=True` replaces them
 
 ## What is not replaced
 
-- Lines that `old_string` doesn't mention: if a line in the middle of a block was left out in `old_string`, the text
-  is not found. Blank lines don't matter.
+- Lines that `old_string` doesn't mention: if a line in the middle of a block was left out in `old_string`, or has
+  changed so much that less than half of it is the same, the text is not found. Blank lines don't matter.
 - Whitespace has to occur exactly: a tab as `old_string` is not found in a file without tabs.
 
 ## Good to know

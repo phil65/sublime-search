@@ -73,6 +73,10 @@ const BLOCK_THRESHOLD: f64 = 0.6;
 /// match to be unambiguous.
 const CLEAR_WINNER_FACTOR: f64 = 3.0;
 
+/// Similarity threshold for each single line of a block. A line below it is not the one that the
+/// search text means: replacing the block would delete a line that the caller doesn't know of.
+const LINE_THRESHOLD: f64 = 0.5;
+
 /// Minimum lines required for block anchor matching.
 const MIN_LINES_FOR_BLOCK: usize = 3;
 
@@ -392,7 +396,8 @@ fn block_anchor_replacer(content: &str, find: &str) -> Vec<String> {
 
 /// Mean similarity of the lines between the first and the last one.
 ///
-/// `search_text` may have one line more than `block`, which counts as not similar at all.
+/// `search_text` may have one line more than `block`, which counts as not similar at all. If one of
+/// the others is a different line, so is the whole block.
 fn calculate_block_similarity(block: &[&str], search_text: &[&str]) -> f64 {
     let last = search_text.len() - 1;
     if last == 1 {
@@ -408,14 +413,19 @@ fn calculate_block_similarity(block: &[&str], search_text: &[&str]) -> f64 {
         search_text.remove(extra.unwrap_or(last - 1));
     }
 
-    let similarity: f64 = (1..block.len() - 1)
-        .map(|i| {
-            let max_len = block[i].chars().count().max(search_text[i].chars().count());
-            let distance = levenshtein_distance(block[i], search_text[i]);
-            similarity_from_distance(distance, max_len)
-        })
+    let similarity: Option<f64> = (1..block.len() - 1)
+        .map(|i| line_similarity(block[i], search_text[i]))
         .sum();
-    similarity / (last - 1) as f64
+    similarity.unwrap_or(0.0) / (last - 1) as f64
+}
+
+/// Similarity of two trimmed lines, or None if they are different lines.
+fn line_similarity(line: &str, search_line: &str) -> Option<f64> {
+    let max_len = line.chars().count().max(search_line.chars().count());
+    let distance = levenshtein_distance(line, search_line);
+    let similarity = similarity_from_distance(distance, max_len);
+    // One typo is a large part of a short line
+    (distance <= 1 || similarity >= LINE_THRESHOLD).then_some(similarity)
 }
 
 /// Whitespace-normalized matching replacer.
@@ -648,6 +658,7 @@ fn context_aware_replacer(content: &str, find: &str) -> Vec<String> {
             if block_lines.len() == find_lines.len() {
                 let mut matching_lines = 0;
                 let mut total_non_empty = 0;
+                let mut has_different_line = false;
 
                 for k in 1..block_lines.len() - 1 {
                     let block_line = block_lines[k].trim();
@@ -657,13 +668,16 @@ fn context_aware_replacer(content: &str, find: &str) -> Vec<String> {
                         total_non_empty += 1;
                         if block_line == find_line {
                             matching_lines += 1;
+                        } else if line_similarity(block_line, find_line).is_none() {
+                            has_different_line = true;
                         }
                     }
                 }
 
                 // Require at least 50% similarity
-                if total_non_empty == 0
-                    || (matching_lines as f64 / total_non_empty as f64) >= MIN_SIMILARITY_RATIO
+                if !has_different_line
+                    && (total_non_empty == 0
+                        || (matching_lines as f64 / total_non_empty as f64) >= MIN_SIMILARITY_RATIO)
                 {
                     results.push(block_lines.join("\n"));
                 }
