@@ -4,7 +4,7 @@
 // line numbers (locationless diffs) and apply them to content using
 // fuzzy matching strategies.
 
-use crate::content_replacer::{replace_hunk, ReplaceError};
+use crate::content_replacer::{replace_hunk, ChangedParts, ReplaceError};
 use regex::Regex;
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -368,6 +368,35 @@ pub fn apply_diff_hunks(
     diff_text: &str,
     replace_all: bool,
 ) -> Result<ApplyDiffResult, ApplyDiffError> {
+    apply_hunks(content, diff_text, replace_all, None)
+}
+
+/// Apply diff hunks with line hint for disambiguation.
+///
+/// Similar to apply_diff_hunks but accepts an optional line hint
+/// to help disambiguate when multiple matches exist.
+///
+/// # Arguments
+/// * `content` - The original file content
+/// * `diff_text` - The diff text containing hunks to apply
+/// * `line_hint` - Optional line number hint for disambiguation
+///
+/// # Returns
+/// Result with the modified content or an error
+pub fn apply_diff_hunks_with_hint(
+    content: &str,
+    diff_text: &str,
+    line_hint: Option<u32>,
+) -> Result<ApplyDiffResult, ApplyDiffError> {
+    apply_hunks(content, diff_text, false, line_hint)
+}
+
+fn apply_hunks(
+    content: &str,
+    diff_text: &str,
+    replace_all: bool,
+    line_hint: Option<u32>,
+) -> Result<ApplyDiffResult, ApplyDiffError> {
     let hunks = parse_locationless_diff(diff_text);
 
     if hunks.is_empty() {
@@ -376,9 +405,9 @@ pub fn apply_diff_hunks(
 
     let total_count = hunks.len();
     let mut current_content = content.to_string();
+    let mut changed = ChangedParts::default();
     let mut applied_count = 0;
     let mut hunk_results = Vec::with_capacity(total_count);
-    let mut failed_previews: Vec<String> = Vec::new();
 
     for hunk in &hunks {
         // Skip pure insertions without context
@@ -394,7 +423,7 @@ pub fn apply_diff_hunks(
         }
 
         // Try to apply this hunk using the strategies of replace_content
-        match replace_hunk(&current_content, hunk, replace_all, None) {
+        match replace_hunk(&current_content, hunk, replace_all, line_hint, &mut changed) {
             Ok(result) => {
                 current_content = result.content;
                 applied_count += 1;
@@ -412,14 +441,6 @@ pub fn apply_diff_hunks(
                     ReplaceError::MultipleMatches { message, .. } => message.clone(),
                     ReplaceError::NoChange => "old_text and new_text are identical".to_string(),
                 };
-
-                // Collect preview of failed hunk for error reporting
-                let preview: String = hunk.old_text.chars().take(50).collect();
-                failed_previews.push(if hunk.old_text.len() > 50 {
-                    format!("{}...", preview)
-                } else {
-                    preview
-                });
 
                 hunk_results.push(HunkResult {
                     success: false,
@@ -466,101 +487,6 @@ fn no_hunks_applied(hunk_results: Vec<HunkResult>) -> ApplyDiffError {
         message,
         hunk_results,
     }
-}
-
-/// Apply diff hunks with line hint for disambiguation.
-///
-/// Similar to apply_diff_hunks but accepts an optional line hint
-/// to help disambiguate when multiple matches exist.
-///
-/// # Arguments
-/// * `content` - The original file content
-/// * `diff_text` - The diff text containing hunks to apply
-/// * `line_hint` - Optional line number hint for disambiguation
-///
-/// # Returns
-/// Result with the modified content or an error
-pub fn apply_diff_hunks_with_hint(
-    content: &str,
-    diff_text: &str,
-    line_hint: Option<u32>,
-) -> Result<ApplyDiffResult, ApplyDiffError> {
-    let hunks = parse_locationless_diff(diff_text);
-
-    if hunks.is_empty() {
-        return Err(ApplyDiffError::NoHunksFound);
-    }
-
-    let total_count = hunks.len();
-    let mut current_content = content.to_string();
-    let mut applied_count = 0;
-    let mut hunk_results = Vec::with_capacity(total_count);
-    let mut failed_previews: Vec<String> = Vec::new();
-
-    for hunk in &hunks {
-        // Skip pure insertions without context
-        if hunk.old_text.trim().is_empty() {
-            hunk_results.push(HunkResult {
-                success: false,
-                strategy: None,
-                error: Some("Pure insertion hunk (no context) - skipped".to_string()),
-                start_line: None,
-                end_line: None,
-            });
-            continue;
-        }
-
-        // Try to apply this hunk using the strategies of replace_content with line hint
-        match replace_hunk(&current_content, hunk, false, line_hint) {
-            Ok(result) => {
-                current_content = result.content;
-                applied_count += 1;
-                hunk_results.push(HunkResult {
-                    success: true,
-                    strategy: Some(result.strategy),
-                    error: None,
-                    start_line: Some(result.start_line),
-                    end_line: Some(result.end_line),
-                });
-            }
-            Err(e) => {
-                let error_msg = match &e {
-                    ReplaceError::NotFound { message, .. } => message.clone(),
-                    ReplaceError::MultipleMatches { message, .. } => message.clone(),
-                    ReplaceError::NoChange => "old_text and new_text are identical".to_string(),
-                };
-
-                let preview: String = hunk.old_text.chars().take(50).collect();
-                failed_previews.push(if hunk.old_text.len() > 50 {
-                    format!("{}...", preview)
-                } else {
-                    preview
-                });
-
-                hunk_results.push(HunkResult {
-                    success: false,
-                    strategy: None,
-                    error: Some(error_msg),
-                    start_line: None,
-                    end_line: None,
-                });
-            }
-        }
-    }
-
-    let all_applied = applied_count == total_count;
-
-    if applied_count == 0 {
-        return Err(no_hunks_applied(hunk_results));
-    }
-
-    Ok(ApplyDiffResult {
-        content: current_content,
-        applied_count,
-        total_count,
-        hunk_results,
-        all_applied,
-    })
 }
 
 #[cfg(test)]
