@@ -77,6 +77,9 @@ const CLEAR_WINNER_FACTOR: f64 = 3.0;
 /// search text means: replacing the block would delete a line that the caller doesn't know of.
 const LINE_THRESHOLD: f64 = 0.5;
 
+/// What a caller has to escape inside of a string literal, apart from line breaks.
+const ESCAPED_CHARS: [char; 7] = ['\\', '\'', '"', '`', '$', '\t', '\r'];
+
 /// How many characters may differ in the first line of text if the search text starts with a blank
 /// line. That line tells a block from a similar one (another function with nearly the same body), so
 /// it has to be the same apart from a typo; without the blank line, it has to be equal.
@@ -126,6 +129,12 @@ enum Unit {
     },
 }
 
+/// The ranges of the text with LF line endings that were replaced, and by what.
+struct Replacement {
+    ranges: Vec<Range<usize>>,
+    text: String,
+}
+
 /// The parts of the content that the hunks of a diff have changed so far, as ranges of the text with
 /// LF line endings. An empty range is a place where lines were removed.
 #[derive(Default)]
@@ -138,15 +147,16 @@ impl ChangedParts {
             .any(|part| part.start < range.end && range.start < part.end)
     }
 
-    /// Note that `replacement` was put in place of `ranges`. `parts` are the changed ones in it.
-    fn add(&mut self, ranges: &[Range<usize>], replacement: &str, parts: &[Range<usize>]) {
+    /// `parts` are the changed ones in the text of `replacement`.
+    fn add(&mut self, replacement: &Replacement, parts: &[Range<usize>]) {
+        let Replacement { ranges, text } = replacement;
         let mut added = Vec::new();
         let position = |range: &Range<usize>| {
             let (mut start, mut end) = (range.start, range.end);
             for replaced in ranges {
                 if replaced.end <= range.start {
-                    start = start + replacement.len() - replaced.len();
-                    end = end + replacement.len() - replaced.len();
+                    start = start + text.len() - replaced.len();
+                    end = end + text.len() - replaced.len();
                 }
             }
             start..end
@@ -238,7 +248,7 @@ pub(crate) fn replace_hunk(
     if removes_last && !only_removes {
         new_text.push('\n');
     }
-    let (result, ranges) = replace(
+    let (result, replacement) = replace(
         content,
         &hunk.old_text,
         &new_text,
@@ -250,12 +260,17 @@ pub(crate) fn replace_hunk(
         },
         changed,
     )?;
-    let parts = if ranges.iter().any(|range| changed.overlap(range)) {
-        vec![0..new_text.len()]
-    } else {
+    let is_as_in_hunk = replacement.text == new_text
+        && !replacement
+            .ranges
+            .iter()
+            .any(|range| changed.overlap(range));
+    let parts = if is_as_in_hunk {
         changed_parts(hunk)
+    } else {
+        vec![0..replacement.text.len()]
     };
-    changed.add(&ranges, &new_text, &parts);
+    changed.add(&replacement, &parts);
     Ok(result)
 }
 
@@ -267,10 +282,10 @@ fn replace(
     line_hint: Option<u32>,
     unit: Unit,
     changed: &ChangedParts,
-) -> Result<(ReplaceResult, Vec<Range<usize>>), ReplaceError> {
+) -> Result<(ReplaceResult, Replacement), ReplaceError> {
     // Matching runs on LF-normalized text; a file whose line endings are all CRLF gets
     // them back, so a one-line edit doesn't rewrite every line ending.
-    let (mut result, ranges) = replace_lf(
+    let (mut result, replacement) = replace_lf(
         content,
         old_string,
         new_string,
@@ -283,7 +298,7 @@ fn replace(
         result.content = result.content.replace('\n', "\r\n");
         result.matched_text = result.matched_text.replace('\n', "\r\n");
     }
-    Ok((result, ranges))
+    Ok((result, replacement))
 }
 
 /// Whether every line ending of `content` is CRLF (and there is at least one).
@@ -292,7 +307,7 @@ fn uses_crlf(content: &str) -> bool {
     crlf > 0 && crlf == content.matches('\n').count()
 }
 
-/// The result and the replaced ranges, both for the content with LF line endings.
+/// Both parts of the result are for the content with LF line endings.
 fn replace_lf(
     content: &str,
     old_string: &str,
@@ -301,7 +316,7 @@ fn replace_lf(
     line_hint: Option<u32>,
     unit: Unit,
     changed: &ChangedParts,
-) -> Result<(ReplaceResult, Vec<Range<usize>>), ReplaceError> {
+) -> Result<(ReplaceResult, Replacement), ReplaceError> {
     // Validate inputs
     if old_string.is_empty() {
         return Err(ReplaceError::NotFound {
@@ -339,12 +354,21 @@ fn replace_lf(
         // The first strategy that finds something decides, also if it is ambiguous: a later one
         // may see only one of the places
         let texts = replacer(&content, search_text);
-        let ranges = find_ranges(&content, &texts, whole_lines, |range| match unit {
-            Unit::Text => fit_text(&content, range, &old_string, &new_string, strategy),
-            Unit::Lines {
-                removes_last,
-                only_removes,
-            } => fit_lines(&content, range, blank_lines, removes_last, only_removes),
+        let ranges = find_ranges(&content, &texts, whole_lines, |range| {
+            // If the file has escapes that the search text lacks, the new text lacks them, too
+            if strategy == "escape_normalized"
+                && new_string.contains(ESCAPED_CHARS)
+                && content[range.clone()] != unescape(search_text)
+            {
+                return None;
+            }
+            match unit {
+                Unit::Text => fit_text(&content, range, &old_string, &new_string, strategy),
+                Unit::Lines {
+                    removes_last,
+                    only_removes,
+                } => fit_lines(&content, range, blank_lines, removes_last, only_removes),
+            }
         });
         if ranges.is_empty() {
             continue;
@@ -361,6 +385,11 @@ fn replace_lf(
 
     if let Some((strategy, ranges)) = found {
         let mut ranges = one_per_place(&content, ranges);
+        let new_string = if strategy == "escape_normalized" {
+            unescape_like(&new_string, &old_string, &content)
+        } else {
+            new_string
+        };
         let lines = start_lines(&content, &ranges);
         // Blocks that are only similar to old_string may differ from each other: replacing all of
         // them by the same text would lose the differences
@@ -410,7 +439,13 @@ fn replace_lf(
             matched_text,
             strategy: strategy.to_string(),
         };
-        return Ok((result, ranges));
+        return Ok((
+            result,
+            Replacement {
+                ranges,
+                text: new_string,
+            },
+        ));
     }
 
     // Build helpful error with fuzzy match context
@@ -1007,6 +1042,24 @@ fn unescape(text: &str) -> String {
         chars.next();
     }
     result
+}
+
+/// Undo the escapes of `new_string` like those of `old_string`, which was found in `content` that way.
+fn unescape_like(new_string: &str, old_string: &str, content: &str) -> String {
+    // If only the quotes were escaped, next to real line breaks, a `\n` is one of the code
+    let has_line_breaks = old_string.contains('\n') || new_string.contains('\n');
+    if has_line_breaks && content.contains(&unescape_quotes(old_string)) {
+        unescape_quotes(new_string)
+    } else {
+        unescape(new_string)
+    }
+}
+
+fn unescape_quotes(text: &str) -> String {
+    text.replace("\\'", "'")
+        .replace("\\\"", "\"")
+        .replace("\\`", "`")
+        .replace("\\$", "$")
 }
 
 /// Trimmed boundary matching replacer.

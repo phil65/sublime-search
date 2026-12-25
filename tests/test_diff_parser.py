@@ -636,3 +636,11 @@ class TestHunksReferToTheOriginal:
 
         assert result.all_applied
         assert result.content == "uno\nzwei\n"
+
+    def test_escaped_quotes_in_a_diff(self) -> None:
+        diff = '@@\n-print(\\"a\\")\n+print(\\"b\\")\n@@\n-print("b")\n+print("c")\n'
+
+        result = apply_diff_hunks('print("a")\nx\nprint("b")\n', diff)
+
+        assert result.all_applied
+        assert result.content == 'print("b")\nx\nprint("c")\n'

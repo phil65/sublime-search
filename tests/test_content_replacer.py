@@ -527,3 +527,42 @@ class TestEscapeNormalized:
         # A backslash at the end of a line is not what `\\n` stands for
         result = try_replace_content("one\\\ntwo\n", "one\\\\ntwo", "x")
         assert result.error_type == "not_found"
+
+    @pytest.mark.parametrize(
+        ("content", "old", "new", "expected"),
+        [
+            # All of it was escaped once too often
+            (
+                "def f():\n    a = 1\n    return a\n",
+                "    a = 1\\n    return a",
+                "    a = 2\\n    return a + 1",
+                "def f():\n    a = 2\n    return a + 1\n",
+            ),
+            ('print("hi")\n', 'print(\\"hi\\")', 'print(\\"bye\\\\n\\")', 'print("bye\\n")\n'),
+            # Only the quotes: the line breaks are real, so `\\n` belongs to the code
+            (
+                'print("hi")\nx = 1\n',
+                'print(\\"hi\\")\nx = 1',
+                'print(\\"a\\nb\\")\nx = 2',
+                'print("a\\nb")\nx = 2\n',
+            ),
+        ],
+    )
+    def test_new_string_is_unescaped_like_old_string(
+        self, content: str, old: str, new: str, expected: str
+    ) -> None:
+        result = replace_content(content, old, new)
+        assert result.strategy == "escape_normalized"
+        assert result.content == expected
+
+    def test_escapes_of_the_file_are_not_lost(self) -> None:
+        content = 'msg = "say \\"hi\\" now"\n'
+        old = 'msg = "say "hi" now"'
+
+        result = try_replace_content(content, old, 'msg = "say "bye" now"')
+        assert result.error_type == "not_found"
+        assert result.closest_match is not None
+        assert result.closest_match.text == content.rstrip()
+
+        # Nothing to escape in the new text
+        assert replace_content(content, old, "msg = None").content == "msg = None\n"
