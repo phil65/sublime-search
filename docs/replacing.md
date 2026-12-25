@@ -15,6 +15,7 @@ unless one of them is clearly the most similar. `replace_all=True` replaces them
 
 - Lines that `old_string` doesn't mention: if a line in the middle of a block was left out in `old_string`, or has
   changed so much that less than half of it is the same, the text is not found. Blank lines don't matter.
+- A block with another first line. After blank lines at the start of `old_string`, it may have a typo.
 - Whitespace has to occur exactly: a tab as `old_string` is not found in a file without tabs.
 
 ## Good to know

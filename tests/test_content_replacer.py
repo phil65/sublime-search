@@ -307,6 +307,75 @@ class TestBlockLength:
         )
 
 
+class TestBlankLinesAroundOldString:
+    """A blank first line was the only thing compared at the start of a block."""
+
+    CONTENT = "a = 1\n\n\ndef load(path):\n    data = read(path)\n    return data\n\n\nx = 1\n"
+
+    @pytest.mark.parametrize("blank_lines", ["\n", "\n\n", "  \n"])
+    @pytest.mark.parametrize("first_line", ["def other(a, b, c):", "SECRET = save()"])
+    def test_unrelated_line_is_kept(self, blank_lines: str, first_line: str) -> None:
+        """The line in place of the first one was deleted."""
+        content = "a = 1\n\n\nSECRET = load()\n\n\ndef f():\n    x\n"
+        old = f"{blank_lines}{first_line}\n\ndef f():\n"
+        assert _replace(content, old, f"{blank_lines}def f(a):\n") == []
+
+    @pytest.mark.parametrize(
+        "old", ["\ndef store(p):\n    data = 1\n    return data", "\n}\n  b\n  c\nend"]
+    )
+    def test_first_line_has_to_be_there(self, old: str) -> None:
+        """Without it, the block would start with the second line."""
+        content = "x\n\n    data = 1\n    return data\n\n  b\n  c\nend\n"
+        assert _replace(content, old, "NEW") == []
+
+    def test_similar_block(self) -> None:
+        """Only the first line tells it from the one that old_string means."""
+        old = "\ndef load_all(paths):\n    data = read(path)\n    return data"
+        assert _replace(self.CONTENT, old, "NEW") == []
+
+    @pytest.mark.parametrize("count", [1, 2, 3])
+    @pytest.mark.parametrize("typo", ["def laod(path):", "def load(path)", "dta = "])
+    def test_typo(self, count: int, typo: str) -> None:
+        """Each of the two blank lines in the file counted as a place."""
+        blank_lines = "\n" * count
+        old = f"{blank_lines}def load(path):\n    data = read(path)\n    return data\n"
+        if typo.startswith("def"):
+            old = old.replace("def load(path):", typo)
+        else:
+            old = old.replace("data = ", typo)
+        result = replace_content(self.CONTENT, old, f"{blank_lines}NEW")
+        assert result.strategy == "block_anchor"
+        assert result.content.startswith("a = 1\n" + "\n" * max(count, 2) + "NEW\n")
+
+    @pytest.mark.parametrize("kwargs", [{"replace_all": True}, {"line_hint": 9}])
+    def test_same_block_with_fewer_blank_lines(self, kwargs: dict[str, Any]) -> None:
+        """The second one was also found within the first one."""
+        block = "def f():\n    x = 1\n    return x\n"
+        content = f"a\n\n\n{block}b\n\n{block}"
+        old = "\n\ndef f():\n    x = 2\n    return x"
+        expected = {
+            "replace_all": "a\n\n\nNEW\nb\n\n\nNEW\n",
+            "line_hint": f"a\n\n\n{block}b\n\n\nNEW\n",
+        }
+        assert (
+            _replace(content, old, "\n\nNEW", **kwargs) == expected[next(iter(kwargs))]
+        )
+
+    @pytest.mark.parametrize("before", ["\n", "\n\n"])
+    @pytest.mark.parametrize("after", ["", "\n", "\n\n"])
+    def test_other_whitespace(self, before: str, after: str) -> None:
+        """Blank lines around the text took the place of the one that is missing in it."""
+        content = f"x\n{before}foo(a, b)\nbar\n{after}y\n"
+        expected = f"x\n{before}NEW\n{after}y\n"
+        assert _replace(content, "foo( a, b )\n\nbar", "NEW") == expected
+        assert _replace(content, "\nfoo( a, b )\nbar", "\nNEW") == expected
+
+    def test_blank_line_instead_of_a_brace(self) -> None:
+        """It counted as a line with a typo: the brace was deleted."""
+        content = "a {\n  b\n}\n  c\n  d\n  e\nend\n"
+        assert _replace(content, "a {\n  b\n\n  c\n  d\n  e\nend\n", "NEW") == []
+
+
 class TestBlankOldString:
     """Blank text was trimmed to an empty one, which matches everywhere."""
 
