@@ -297,7 +297,7 @@ impl PyStreamingFuzzyMatcher {
     ///
     /// Args:
     ///     chunk: Text chunk to add to the query
-    ///     line_hint: Optional line number hint for match selection
+    ///     line_hint: Optional line number hint (1-based) for match selection
     ///
     /// Returns:
     ///     MatchRange if a match has been found, None otherwise
