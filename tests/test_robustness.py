@@ -89,6 +89,30 @@ class TestLineEndings:
         result = replace_content("a\nb\nc\n", "b", "B\r\nC")
         assert result.content == "a\nB\nC\nc\n"
 
+    @pytest.mark.parametrize(
+        ("content", "old", "new", "expected"),
+        [
+            ("a\r\nb\r\nc\n", "b", "B", "a\r\nB\r\nc\n"),
+            # The lines around it keep theirs, the new ones get that of the replaced one
+            ("a\nb\r\nc\nd", "a\nb\nc", "a\nB\nB2\nc", "a\nB\r\nB2\r\nc\nd"),
+            ("a\r\nb\nc\r\nd", "a\nb\nc", "a\nc", "a\r\nc\r\nd"),
+            # A line without an ending of its own: like the next one, or the last of the file
+            ("a\nb\r\nc\n", "b", "b\nB", "a\nb\r\nB\r\nc\n"),
+            ("a\nb\r\nc", "c", "c\nC", "a\nb\r\nc\r\nC"),
+        ],
+    )
+    def test_mixed_line_endings_stay(
+        self, content: str, old: str, new: str, expected: str
+    ) -> None:
+        result = replace_content(content, old, new)
+        assert result.content == expected
+        assert result.matched_text in content
+
+    def test_diff_on_file_with_mixed_line_endings(self) -> None:
+        diff = "@@\n a\n-b\n+B\n c\n@@\n-e\n"
+        result = apply_diff_hunks("a\nb\r\nc\nd\r\ne\nf\r\n", diff)
+        assert result.content == "a\nB\r\nc\nd\r\nf\r\n"
+
     def test_diff_on_crlf_file(self) -> None:
         diff = "```diff\n-b\n+B\n```"
         assert apply_diff_hunks("a\r\nb\r\nc\r\n", diff).content == "a\r\nB\r\nc\r\n"

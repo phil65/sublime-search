@@ -14,6 +14,7 @@
 //! 8. Context-aware - Use anchor lines for context matching
 
 use std::collections::{BTreeSet, HashSet};
+use std::iter::repeat;
 use std::ops::Range;
 
 use crate::diff_parser::{file_headers, DiffHunk};
@@ -283,8 +284,8 @@ fn replace(
     unit: Unit,
     changed: &ChangedParts,
 ) -> Result<(ReplaceResult, Replacement), ReplaceError> {
-    // Matching runs on LF-normalized text; a file whose line endings are all CRLF gets
-    // them back, so a one-line edit doesn't rewrite every line ending.
+    // Matching runs on LF-normalized text. The replacement is made in the original one, so that the
+    // other lines keep their line endings.
     let (mut result, replacement) = replace_lf(
         content,
         old_string,
@@ -294,17 +295,107 @@ fn replace(
         unit,
         changed,
     )?;
-    if uses_crlf(content) {
-        result.content = result.content.replace('\n', "\r\n");
-        result.matched_text = result.matched_text.replace('\n', "\r\n");
+    if content.contains("\r\n") {
+        let original = OriginalText::new(content);
+        let ranges: Vec<_> = replacement
+            .ranges
+            .iter()
+            .map(|range| original.range(range))
+            .collect();
+        let texts: Vec<_> = ranges
+            .iter()
+            .map(|range| original.with_line_endings(&replacement.text, range))
+            .collect();
+        result.matched_text = content[ranges[0].clone()].to_string();
+        result.content = replace_ranges(content, ranges.into_iter().zip(texts));
     }
     Ok((result, replacement))
 }
 
-/// Whether every line ending of `content` is CRLF (and there is at least one).
-fn uses_crlf(content: &str) -> bool {
-    let crlf = content.matches("\r\n").count();
-    crlf > 0 && crlf == content.matches('\n').count()
+/// A text with CRLF line endings, or both kinds, to transfer edits of its LF version to.
+struct OriginalText<'a> {
+    content: &'a str,
+    /// Where the line breaks that were CRLF are in the LF version
+    crlf: Vec<usize>,
+}
+
+impl<'a> OriginalText<'a> {
+    fn new(content: &'a str) -> Self {
+        let crlf = content
+            .match_indices("\r\n")
+            .enumerate()
+            .map(|(before, (index, _))| index - before)
+            .collect();
+        Self { content, crlf }
+    }
+
+    fn range(&self, lf_range: &Range<usize>) -> Range<usize> {
+        let index = |lf: usize| lf + self.crlf.partition_point(|&line_break| line_break < lf);
+        index(lf_range.start)..index(lf_range.end)
+    }
+
+    /// `text`, which has LF, with the line endings of the lines in `range` that it replaces.
+    ///
+    /// Lines at the start and at the end that are the same in both keep theirs. The others get the
+    /// first one of the lines in between or, if there is none, the next one in the text.
+    fn with_line_endings(&self, text: &str, range: &Range<usize>) -> String {
+        let old: Vec<&str> = self.content[range.clone()].split_inclusive('\n').collect();
+        let new: Vec<&str> = text.split_inclusive('\n').collect();
+        let same = |(old, new): &(&&str, &&str)| {
+            old.trim_end_matches(['\r', '\n']) == new.trim_end_matches('\n')
+        };
+        let at_start = old.iter().zip(&new).take_while(same).count();
+        let rest = old.len().min(new.len()) - at_start;
+        let at_end = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take(rest)
+            .take_while(same)
+            .count();
+
+        let is_crlf = |line: &str| line.ends_with("\r\n");
+        let ending = |lines: &[&str]| {
+            lines
+                .iter()
+                .find(|line| line.ends_with('\n'))
+                .map(|line| is_crlf(line))
+        };
+        let default = ending(&old[at_start..old.len() - at_end])
+            .or_else(|| {
+                let after = &self.content[range.end..];
+                after
+                    .find('\n')
+                    .map(|end| is_crlf(&self.content[..range.end + end + 1]))
+            })
+            .unwrap_or_else(|| {
+                self.content
+                    .rfind('\n')
+                    .is_some_and(|end| is_crlf(&self.content[..=end]))
+            });
+
+        let mut result = String::with_capacity(text.len());
+        for (i, line) in new.iter().enumerate() {
+            let old_line = if i < at_start {
+                old.get(i)
+            } else if i >= new.len() - at_end {
+                old.get(i + old.len() - new.len())
+            } else {
+                None
+            };
+            let crlf = old_line
+                .filter(|line| line.ends_with('\n'))
+                .map_or(default, |line| is_crlf(line));
+            match line.strip_suffix('\n') {
+                Some(line) if crlf => {
+                    result.push_str(line);
+                    result.push_str("\r\n");
+                }
+                _ => result.push_str(line),
+            }
+        }
+        result
+    }
 }
 
 /// Both parts of the result are for the content with LF line endings.
@@ -433,7 +524,7 @@ fn replace_lf(
             end_line -= 1;
         }
         let result = ReplaceResult {
-            content: replace_ranges(&content, &ranges, &new_string),
+            content: replace_ranges(&content, ranges.iter().cloned().zip(repeat(&new_string))),
             start_line: lines[first],
             end_line,
             matched_text,
@@ -664,13 +755,16 @@ fn count_blank_lines<'a>(lines: impl Iterator<Item = &'a &'a str>) -> usize {
     lines.take_while(|line| line.trim().is_empty()).count()
 }
 
-/// Put `new_text` in place of the sorted `ranges`, which don't overlap.
-fn replace_ranges(content: &str, ranges: &[Range<usize>], new_text: &str) -> String {
-    let mut result = String::with_capacity(content.len() + new_text.len());
+/// Put each text in place of its range. The ranges are sorted and don't overlap.
+fn replace_ranges(
+    content: &str,
+    replacements: impl Iterator<Item = (Range<usize>, impl AsRef<str>)>,
+) -> String {
+    let mut result = String::with_capacity(content.len());
     let mut done = 0;
-    for range in ranges {
+    for (range, new_text) in replacements {
         result.push_str(&content[done..range.start]);
-        result.push_str(new_text);
+        result.push_str(new_text.as_ref());
         done = range.end;
     }
     result.push_str(&content[done..]);
@@ -2359,7 +2453,7 @@ def other_function():
         let result = replace_content("a\r\nb\r\nc\r\n", "b", "B", false, None).unwrap();
         assert_eq!(result.content, "a\r\nB\r\nc\r\n");
         let mixed = replace_content("a\r\nb\nc", "b", "B", false, None).unwrap();
-        assert_eq!(mixed.content, "a\nB\nc");
+        assert_eq!(mixed.content, "a\r\nB\nc");
     }
 
     #[test]
