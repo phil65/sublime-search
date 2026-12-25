@@ -959,18 +959,7 @@ fn indentation_flexible_replacer(content: &str, find: &str) -> Vec<String> {
 
 /// Escape sequence normalized matching replacer.
 fn escape_normalized_replacer(content: &str, find: &str) -> Vec<String> {
-    fn unescape_string(text: &str) -> String {
-        text.replace("\\n", "\n")
-            .replace("\\t", "\t")
-            .replace("\\r", "\r")
-            .replace("\\'", "'")
-            .replace("\\\"", "\"")
-            .replace("\\`", "`")
-            .replace("\\$", "$")
-            .replace("\\\\", "\\")
-    }
-
-    let unescaped_find = unescape_string(find);
+    let unescaped_find = unescape(find);
     let mut results = Vec::new();
 
     // Try direct match with unescaped find
@@ -986,13 +975,38 @@ fn escape_normalized_replacer(content: &str, find: &str) -> Vec<String> {
     if !find_lines.is_empty() && lines.len() >= find_lines.len() {
         for i in 0..=lines.len() - find_lines.len() {
             let block = lines[i..i + find_lines.len()].join("\n");
-            if unescape_string(&block) == unescaped_find && !results.contains(&block) {
+            if unescape(&block) == unescaped_find && !results.contains(&block) {
                 results.push(block);
             }
         }
     }
 
     results
+}
+
+/// Undo the escapes of one level: `\\n` becomes `\n`, not a backslash and a line break.
+fn unescape(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            result.push(c);
+            continue;
+        }
+        let escaped = match chars.clone().next() {
+            Some('n') => '\n',
+            Some('t') => '\t',
+            Some('r') => '\r',
+            Some(c @ ('\'' | '"' | '`' | '$' | '\\')) => c,
+            _ => {
+                result.push(c);
+                continue;
+            }
+        };
+        result.push(escaped);
+        chars.next();
+    }
+    result
 }
 
 /// Trimmed boundary matching replacer.

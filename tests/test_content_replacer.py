@@ -515,3 +515,15 @@ def test_replace_result_repr_with_multibyte_text() -> None:
     """repr must not panic when truncating non-ASCII matched text."""
     result = replace_content("€" * 60 + "\n", "€" * 60, "x")
     assert repr(result).endswith("...')")
+
+
+class TestEscapeNormalized:
+    """Text whose line breaks and quotes were escaped once too often."""
+
+    def test_escaped_backslash_is_not_the_start_of_another_escape(self) -> None:
+        content = replace_content('p = "C:\\new"\n', 'p = "C:\\\\new"', "p = None").content
+        assert content == "p = None\n"
+
+        # A backslash at the end of a line is not what `\\n` stands for
+        result = try_replace_content("one\\\ntwo\n", "one\\\\ntwo", "x")
+        assert result.error_type == "not_found"
