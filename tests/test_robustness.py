@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import sys
 import threading
 import time
@@ -108,6 +109,16 @@ class TestPerformance:
         start = time.perf_counter()
         assert not try_replace_content(content, search, "x")
         assert time.perf_counter() - start < 2.0  # noqa: PLR2004
+
+    def test_typos_in_long_lines(self) -> None:
+        """The distance of long lines is only computed as far as it takes no seconds."""
+        line = "".join(random.Random(1).choices("abcdefgh ", k=100_000))
+        typos = f"{line[:30_000]}!{line[30_000:60_000]}!{line[60_000:]}"
+        closest = try_replace_content(line, typos, "x").closest_match
+        assert closest is not None
+        assert closest.similarity > 0.99  # noqa: PLR2004
+        assert replace_content(f"a\n{line}\nb\n", f"a\n{typos}\nb", "x").content == "x\n"
+        assert not try_replace_content(f"a\n{line}\nb\n", f"a\n{line[::-1]}\nb", "x")
 
     def test_closest_match_is_deterministic(self) -> None:
         block = "def f():\n    return 1\n"
