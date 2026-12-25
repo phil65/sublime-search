@@ -71,6 +71,10 @@ const SINGLE_CANDIDATE_THRESHOLD: f64 = 0.6;
 /// Multiple candidates similarity threshold.
 const MULTIPLE_CANDIDATES_THRESHOLD: f64 = 0.3;
 
+/// Largest part of an edit distance matrix to compute (a fraction of a second): the longer two
+/// texts are, such as lines of a minified file, the fewer differences are looked for.
+const MAX_DISTANCE_CELLS: usize = 20_000_000;
+
 /// Minimum lines required for block anchor matching.
 const MIN_LINES_FOR_BLOCK: usize = 3;
 
@@ -718,12 +722,20 @@ fn context_aware_replacer(content: &str, find: &str) -> Vec<String> {
 // ============================================================================
 
 /// Calculate Levenshtein distance between two strings.
-fn levenshtein_distance(s1: &str, s2: &str) -> usize {
+///
+/// If that is too large to compute for long strings, this is the largest possible one.
+pub(crate) fn levenshtein_distance(s1: &str, s2: &str) -> usize {
     let s1_chars: Vec<char> = s1.chars().collect();
     let s2_chars: Vec<char> = s2.chars().collect();
+    let (s1_chars, s2_chars) = strip_common_ends(&s1_chars, &s2_chars);
 
     let len1 = s1_chars.len();
     let len2 = s2_chars.len();
+
+    if len1.saturating_mul(len2) > MAX_DISTANCE_CELLS {
+        return bounded_levenshtein(s1_chars, s2_chars, len1.max(len2))
+            .unwrap_or_else(|| s1.chars().count().max(s2.chars().count()));
+    }
 
     if len1 == 0 {
         return len2;
@@ -892,12 +904,15 @@ fn find_best_fuzzy_match(
     })
 }
 
-/// Levenshtein distance of two char slices, or None if it exceeds `max_distance`.
+/// Levenshtein distance of two char slices, or None if it exceeds `max_distance` (or, for long
+/// ones, what `MAX_DISTANCE_CELLS` allows).
 ///
 /// Only the diagonal band of width `2 * max_distance + 1` is computed, and the
 /// computation stops as soon as a whole row exceeds `max_distance`.
 fn bounded_levenshtein(a: &[char], b: &[char], max_distance: usize) -> Option<usize> {
+    let (a, b) = strip_common_ends(a, b);
     let (len_a, len_b) = (a.len(), b.len());
+    let max_distance = max_distance.min(MAX_DISTANCE_CELLS / len_a.max(1));
     if len_a.abs_diff(len_b) > max_distance {
         return None;
     }
@@ -935,6 +950,19 @@ fn bounded_levenshtein(a: &[char], b: &[char], max_distance: usize) -> Option<us
 
     let distance = prev[len_b];
     (distance <= max_distance).then_some(distance)
+}
+
+/// The parts of two texts without what both start and end with; the edit distance is the same.
+fn strip_common_ends<'a>(mut a: &'a [char], mut b: &'a [char]) -> (&'a [char], &'a [char]) {
+    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    (a, b) = (&a[start..], &b[start..]);
+    let end = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (&a[..a.len() - end], &b[..b.len() - end])
 }
 
 fn similarity_from_distance(distance: usize, max_len: usize) -> f64 {
@@ -1853,6 +1881,20 @@ def other_function():
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_distance_of_long_texts() {
+        // 100 KB: a few differences are found, but no attempt is made to count thousands
+        let text: String = (0..20_000)
+            .map(|i| format!("{:05}", i * 7919 % 99_991))
+            .collect();
+        let similar = text.replacen("07919", "o7919", 1) + "!";
+        let changed: String = text.chars().rev().collect();
+        assert_eq!(levenshtein_distance(&text, &text), 0);
+        assert_eq!(levenshtein_distance(&text, &text[..60_000]), 40_000);
+        assert_eq!(levenshtein_distance(&text, &similar), 2);
+        assert_eq!(levenshtein_distance(&text, &changed), 100_000);
     }
 
     #[test]
