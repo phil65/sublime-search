@@ -133,8 +133,8 @@ else:
 
 Apply diffs without line numbers (the format LLMs tend to produce). Each hunk's
 context and removed lines are located with the same fallback strategies as
-`replace_content`. Input wrapped in `<diff>...</diff>` tags or a diff code fence
-is accepted, and `---`/`+++`/`@@` headers are skipped.
+`replace_content`, but only match whole lines. Input wrapped in `<diff>...</diff>`
+tags or diff code fences is accepted, and `---`/`+++`/`@@` headers are skipped.
 
 ```python
 from sublime_search import apply_diff_hunks, parse_locationless_diff
