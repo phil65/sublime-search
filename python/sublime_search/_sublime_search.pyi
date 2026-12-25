@@ -565,7 +565,7 @@ def try_apply_diff_hunks(
         content: The original file content
         diff_text: The diff text containing hunks to apply
         replace_all: Whether to replace all occurrences
-        line_hint: Optional line number hint for disambiguation
+        line_hint: Optional line number hint for disambiguation, not used with replace_all
 
     Returns:
         ApplyDiffResult with success info, or None if no hunks found.

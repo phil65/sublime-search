@@ -44,6 +44,11 @@ class TestUnicodeIndentation:
     def test_trim_diff_with_nbsp_and_tabs(self) -> None:
         assert trim_diff("+\t\ta\n+\t\u00a0b") == "+\ta\n+\u00a0b"
 
+    @pytest.mark.parametrize("blank", ["\u00a0", "\u3000\u3000", "", "  "])
+    def test_trim_diff_with_blank_line(self, blank: str) -> None:
+        """The cut could be inside of a character."""
+        assert trim_diff(f"+    a\n+{blank}") == f"+a\n+{blank.strip(' ')}"
+
     def test_trim_diff_still_trims_ascii_indent(self) -> None:
         assert trim_diff("+    a\n-    b\n      c") == "+a\n-b\n  c"
 
@@ -51,6 +56,23 @@ class TestUnicodeIndentation:
         content = "x\n  \u3000a\n  b\ny"
         result = try_replace_content(content, "\u3000a\nb\nzz", "q")
         assert not result  # no panic, just not found
+
+
+class TestClosestMatchDiff:
+    """The diff to the closest match was cut inside of a character."""
+
+    TEXT = "x" + "ä" * 1500
+
+    def test_not_found_is_retryable(self) -> None:
+        result = try_replace_content(f"{self.TEXT}b\n", f"{self.TEXT}c", "new")
+        assert (result.error_type, result.retryable) == ("not_found", True)
+        assert result.closest_match is not None
+        assert result.closest_match.diff.endswith("ä\n...(diff truncated)")
+
+    def test_other_hunks_are_applied(self) -> None:
+        diff = f"-first\n+FIRST\n\n-{self.TEXT}c\n+new"
+        result = apply_diff_hunks(f"first\n{self.TEXT}b\n", diff)
+        assert (result.applied_count, result.total_count) == (1, 2)
 
 
 class TestLineEndings:
