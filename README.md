@@ -118,7 +118,7 @@ result = try_replace_content(content, "not found", "replacement")
 if result:  # TryReplaceResult is falsy on failure
     print(result.result.content)
 else:
-    print(result.error_type)    # "not_found", "multiple_matches", or "no_change"
+    print(result.error_type)    # "not_found", "multiple_matches", "no_change" or "invalid_text"
     print(result.error)         # Detailed error message
     print(result.retryable)     # True for not_found / multiple_matches
     print(result.closest_match) # FuzzyMatchInfo if a close match was found

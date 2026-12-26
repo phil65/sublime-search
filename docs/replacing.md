@@ -22,8 +22,12 @@ unless one of them is clearly the most similar. `replace_all=True` replaces them
 
 - `new_string` is inserted as given. A match that was found with another indentation does not change the
   indentation of the new text.
-- CRLF and LF are treated as equal. If all line endings of `content` are CRLF, the result has CRLF too.
+- One exception: if `old_string` was only found after undoing escapes (`\n` for a line break, `\"` for a quote),
+  `new_string` is unescaped the same way. In the other direction, for escapes that only the file has, a `new_string`
+  with quotes or backslashes is refused as not found.
+- CRLF and LF are treated as equal. The new text gets the line endings of the lines it replaces, those of all other
+  lines stay as they are.
 - If `old_string` ends with a line break, but was found with another indentation, its line break is replaced only
   if `new_string` ends with one too (or is empty), so that two lines are never joined.
 - With `replace_all=True`, `start_line` and `end_line` are those of the first occurrence.
-- Line numbers start at 1.
+- Line numbers start at 1. A `line_hint` outside of the file means its first or last line.

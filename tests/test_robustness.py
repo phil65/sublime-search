@@ -10,9 +10,12 @@ import time
 import pytest
 from sublime_search import (
     RetryableError,
+    StreamingFuzzyMatcher,
     apply_diff_hunks,
+    get_best_matches,
     replace_content,
     trim_diff,
+    try_apply_diff_hunks,
     try_replace_content,
 )
 
@@ -89,9 +92,95 @@ class TestLineEndings:
         result = replace_content("a\nb\nc\n", "b", "B\r\nC")
         assert result.content == "a\nB\nC\nc\n"
 
+    @pytest.mark.parametrize(
+        ("content", "old", "new", "expected"),
+        [
+            ("a\r\nb\r\nc\n", "b", "B", "a\r\nB\r\nc\n"),
+            # The lines around it keep theirs, the new ones get that of the replaced one
+            ("a\nb\r\nc\nd", "a\nb\nc", "a\nB\nB2\nc", "a\nB\r\nB2\r\nc\nd"),
+            ("a\r\nb\nc\r\nd", "a\nb\nc", "a\nc", "a\r\nc\r\nd"),
+            # A line without an ending of its own: like the next one, or the last of the file
+            ("a\nb\r\nc\n", "b", "b\nB", "a\nb\r\nB\r\nc\n"),
+            ("a\nb\r\nc", "c", "c\nC", "a\nb\r\nc\r\nC"),
+        ],
+    )
+    def test_mixed_line_endings_stay(
+        self, content: str, old: str, new: str, expected: str
+    ) -> None:
+        result = replace_content(content, old, new)
+        assert result.content == expected
+        assert result.matched_text in content
+
+    def test_diff_on_file_with_mixed_line_endings(self) -> None:
+        diff = "@@\n a\n-b\n+B\n c\n@@\n-e\n"
+        result = apply_diff_hunks("a\nb\r\nc\nd\r\ne\nf\r\n", diff)
+        assert result.content == "a\nB\r\nc\nd\r\nf\r\n"
+
     def test_diff_on_crlf_file(self) -> None:
         diff = "```diff\n-b\n+B\n```"
         assert apply_diff_hunks("a\r\nb\r\nc\r\n", diff).content == "a\r\nB\r\nc\r\n"
+
+
+class TestArgumentsOfToolCalls:
+    """What a model puts into a tool call, and file names, can have any number and any code point."""
+
+    @pytest.mark.parametrize(
+        ("line_hint", "expected"),
+        [
+            (-(2**70), "b\nx\na\n"),
+            (-1, "b\nx\na\n"),
+            (0, "b\nx\na\n"),
+            (2**32, "a\nx\nb\n"),
+            (2**70, "a\nx\nb\n"),
+        ],
+    )
+    def test_line_hint_outside_of_the_file(self, line_hint: int, expected: str) -> None:
+        content = "a\nx\na\n"
+        result = replace_content(content, "a", "b", line_hint=line_hint)
+        assert result.content == expected
+        try_result = try_replace_content(content, "a", "b", line_hint=line_hint).result
+        assert try_result is not None
+        assert try_result.content == expected
+        diff_result = try_apply_diff_hunks(content, "-a\n+b", line_hint=line_hint)
+        assert diff_result is not None
+        assert diff_result.content == expected
+        assert StreamingFuzzyMatcher(content).push("a\n", line_hint) is not None
+
+    def test_line_hint_has_to_be_a_number(self) -> None:
+        with pytest.raises(TypeError):
+            try_replace_content("a", "a", "b", line_hint="1")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("bad", ["content", "old_string", "new_string"])
+    def test_replace_text_with_single_surrogates(self, bad: str) -> None:
+        names = ["content", "old_string", "new_string"]
+        content, old, new = (
+            text + "\ud83d" * (name == bad) for name, text in zip(names, "aab")
+        )
+        result = try_replace_content(content, old, new)
+        assert not result
+        assert result.error_type == "invalid_text"
+        assert result.error is not None
+        assert bad in result.error
+        assert result.retryable is (bad != "content")
+
+    @pytest.mark.parametrize(
+        ("content", "diff"),
+        [("a\ud83d", "-a\n+b\n\n-c\n+d"), ("a", "-a\n+\ud83d\n\n-c\n+d")],
+    )
+    def test_diff_with_single_surrogates(self, content: str, diff: str) -> None:
+        result = try_apply_diff_hunks(content, diff)
+        assert result is not None
+        assert not result.all_applied
+        assert (result.applied_count, result.total_count) == (0, 2)
+        assert result.content == content
+        for hunk_result in result.hunk_results:
+            assert "not valid Unicode" in (hunk_result.error or "")
+        assert try_apply_diff_hunks("a", "no diff \ud83d") is None
+
+    def test_best_matches_with_undecodable_file_name(self) -> None:
+        names = ["b.txt", "a\udcff.txt", "abc"]
+        matches = get_best_matches("a", names)
+        assert {name for name, _ in matches} == {"a\udcff.txt", "abc"}
 
 
 def _not_found_case() -> tuple[str, str]:

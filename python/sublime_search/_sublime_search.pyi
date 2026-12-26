@@ -230,7 +230,7 @@ class TryReplaceResult:
 
     @property
     def error_type(self) -> str | None:
-        """Error type: 'not_found', 'multiple_matches', 'no_change' or 'internal_error'."""
+        """Error type: 'not_found', 'multiple_matches', 'no_change', 'invalid_text' or 'internal_error'."""
         ...
 
     @property
@@ -423,8 +423,8 @@ def replace_content(
         replace_all: If True, replace all occurrences
         line_hint: Optional line number hint for disambiguation
 
-    Line endings: matching ignores CRLF vs LF; if every line ending of `content` is
-    CRLF, the result keeps CRLF. The work runs without holding the GIL.
+    Line endings: matching ignores CRLF vs LF. The new text gets the line endings of the
+    lines it replaces, all others stay. The work runs without holding the GIL.
 
     Returns:
         ReplaceResult with the new content and match information

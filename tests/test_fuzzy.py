@@ -117,3 +117,16 @@ def test_performance():
 
     # Just ensure it completes in reasonable time, not a strict test
     assert duration < 1.0, f"Took too long: {duration:.2f} seconds"
+
+
+@pytest.mark.parametrize(
+    ("pattern", "text"),
+    [("ΑΣ", "ΑΣΤΕΡΙ"), ("ας", "ΑΣΤΕΡΙ"), ("ασ", "ένας"), ("ΟΔΟΣ", "οδος")],
+)
+def test_all_forms_of_sigma_are_the_same_letter(pattern: str, text: str) -> None:
+    assert sublime_search.fuzzy_match_simple(pattern, text)
+    assert sublime_search.fuzzy_match(pattern, text)[0]
+
+
+def test_sigma_with_case_sensitivity() -> None:
+    assert not sublime_search.fuzzy_match_simple("σ", "ς", case_sensitive=True)

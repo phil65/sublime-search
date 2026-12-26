@@ -93,7 +93,8 @@ sublime-search` or let conftest run `maturin develop`).
   (`--features pyo3/abi3-py311`). Installers prefer the exact `cpXY` wheel; the abi3 wheel is
   the fallback for newer CPythons (3.16+), free-threaded builds can't use it (they build from
   the sdist; PyO3 >= 0.29 accepts the next CPython version with a warning). Once PyO3 supports
-  a new CPython: bump `pyo3` and add the version to the Windows/macOS lists below.
+  a new CPython: bump `pyo3` and add the version to the Windows/macOS lists below, and its `t` build
+  to the free-threaded steps after them.
 - Release: pushing a tag runs the `release` job, which publishes to PyPI via Trusted
   Publishing (OIDC, no token). Windows/macOS jobs list Python versions explicitly
   (`--find-interpreter` only finds installed ones); update them when adding a Python version.

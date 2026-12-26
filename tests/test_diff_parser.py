@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from sublime_search import (
     RetryableError,
@@ -582,3 +584,63 @@ class TestHunkResult:
 
         assert "HunkResult" in repr_str
         assert "success=True" in repr_str
+
+
+class TestHunksReferToTheOriginal:
+    """The removed lines of a hunk are not looked for in the text that an earlier hunk wrote."""
+
+    @pytest.mark.parametrize(
+        "options", [{}, {"line_hint": 1}, {"replace_all": True}], ids=str
+    )
+    @pytest.mark.parametrize(
+        ("content", "diff", "expected"),
+        [
+            (
+                "def a():\n    return 1\n\ndef b():\n    return 2\n",
+                "@@\n-    return 1\n+    return 2\n@@\n-    return 2\n+    return 3\n",
+                "def a():\n    return 2\n\ndef b():\n    return 3\n",
+            ),
+            (
+                "one\nmiddle\ntwo\n",
+                "@@\n-one\n+two\n@@\n-two\n+one\n",
+                "two\nmiddle\none\n",
+            ),
+            # The new text is what the second hunk has literally, but the file is indented with tabs
+            (
+                "\treturn 1\n#\n\treturn 2\n",
+                "@@\n-    return 1\n+    return 2\n@@\n-    return 2\n+    return 3\n",
+                "    return 2\n#\n    return 3\n",
+            ),
+            # After the removal, `a` and `b` are neighbours at the start, too
+            (
+                "a\nx\nb\n#\na\nb\n",
+                "@@\n-x\n@@\n a\n-b\n+c\n",
+                "a\nb\n#\na\nc\n",
+            ),
+        ],
+    )
+    def test_earlier_changes_are_no_candidates(
+        self, content: str, diff: str, expected: str, options: dict[str, Any]
+    ) -> None:
+        result = try_apply_diff_hunks(content, diff, **options)
+
+        assert result is not None
+        assert result.all_applied
+        assert result.content == expected
+
+    def test_a_hunk_may_continue_an_earlier_one(self) -> None:
+        # Not a valid diff, but models write it
+        diff = "@@\n-one\n+uno\n@@\n uno\n-two\n+dos\n@@\n-dos\n+zwei\n"
+
+        result = apply_diff_hunks("one\ntwo\n", diff)
+
+        assert result.all_applied
+        assert result.content == "uno\nzwei\n"
+
+    def test_escaped_quotes_in_a_diff(self) -> None:
+        diff = '@@\n-print(\\"a\\")\n+print(\\"b\\")\n@@\n-print("b")\n+print("c")\n'
+
+        result = apply_diff_hunks('print("a")\nx\nprint("b")\n', diff)
+
+        assert result.all_applied
+        assert result.content == 'print("b")\nx\nprint("c")\n'

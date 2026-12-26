@@ -11,6 +11,8 @@ space, or any other text, ends a hunk.
   counts as failed.
 - A hunk matches whole lines: `-import os` is not applied to `import os.path`. Another indentation is fine.
 - Removed lines go with their line break.
+- The lines of a hunk are those of the file before the diff. They are only looked for in the text that an earlier
+  hunk wrote if they are nowhere else.
 - File headers (`--- a/file`, then `+++ b/file`) and `@@` lines are skipped, and end a hunk too. A removed line
   whose own text starts with `--`, such as an SQL comment, is not taken for a header.
 - `\ No newline at end of file` is skipped: a diff can't add or remove the line break at the end of the file.
