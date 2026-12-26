@@ -4,7 +4,7 @@
 // line numbers (locationless diffs) and apply them to content using
 // fuzzy matching strategies.
 
-use crate::content_replacer::{replace_hunk, ChangedParts, ReplaceError};
+use crate::content_replacer::{ChangedParts, ReplaceError, replace_hunk};
 use regex::Regex;
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -230,10 +230,10 @@ pub fn parse_locationless_diff(diff_text: &str) -> Vec<DiffHunk> {
     }
 
     // Don't forget the last hunk
-    if !current_hunk_lines.is_empty() {
-        if let Some(hunk) = parse_single_hunk(&current_hunk_lines) {
-            hunks.push(hunk);
-        }
+    if !current_hunk_lines.is_empty()
+        && let Some(hunk) = parse_single_hunk(&current_hunk_lines)
+    {
+        hunks.push(hunk);
     }
 
     hunks

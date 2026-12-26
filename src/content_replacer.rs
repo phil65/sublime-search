@@ -17,7 +17,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::iter::repeat;
 use std::ops::Range;
 
-use crate::diff_parser::{file_headers, DiffHunk};
+use crate::diff_parser::{DiffHunk, file_headers};
 
 /// Result of a successful replacement operation.
 #[derive(Debug, Clone)]
@@ -266,6 +266,7 @@ pub(crate) fn replace_hunk(
             .ranges
             .iter()
             .any(|range| changed.overlap(range));
+    #[allow(clippy::single_range_in_vec_init)] // one range, not its numbers
     let parts = if is_as_in_hunk {
         changed_parts(hunk)
     } else {
@@ -790,7 +791,7 @@ fn line_trimmed_replacer(content: &str, find: &str) -> Vec<String> {
     let mut search_lines: Vec<&str> = find.lines().collect();
 
     // Remove trailing empty line if present
-    if search_lines.last().map_or(false, |l| l.is_empty()) {
+    if search_lines.last().is_some_and(|l| l.is_empty()) {
         search_lines.pop();
     }
 
@@ -841,7 +842,7 @@ fn block_anchor_replacer(content: &str, find: &str) -> Vec<String> {
     let mut search_lines: Vec<&str> = find.lines().collect();
 
     // Remove trailing empty line if present
-    if search_lines.last().map_or(false, |l| l.is_empty()) {
+    if search_lines.last().is_some_and(|l| l.is_empty()) {
         search_lines.pop();
     }
 
@@ -1019,10 +1020,10 @@ fn whitespace_normalized_replacer(content: &str, find: &str) -> Vec<String> {
     } else {
         // Single line matches
         for line in &lines {
-            if normalize_whitespace(line) == normalized_find {
-                if found_matches.insert(line.to_string()) {
-                    results.push(line.to_string());
-                }
+            if normalize_whitespace(line) == normalized_find
+                && found_matches.insert(line.to_string())
+            {
+                results.push(line.to_string());
             }
         }
     }
@@ -1178,7 +1179,7 @@ fn context_aware_replacer(content: &str, find: &str) -> Vec<String> {
     }
 
     // Remove trailing empty line if present
-    if find_lines.last().map_or(false, |l| l.is_empty()) {
+    if find_lines.last().is_some_and(|l| l.is_empty()) {
         find_lines.pop();
     }
 
@@ -1665,7 +1666,7 @@ fn build_multiple_matches_error(
         .chars()
         .take(60)
         .collect();
-    let ellipsis = if old_string.lines().next().map_or(false, |l| l.len() > 60) {
+    let ellipsis = if old_string.lines().next().is_some_and(|l| l.len() > 60) {
         "..."
     } else {
         ""

@@ -82,6 +82,7 @@ fn valid_text<'a>(name: &str, text: &'a Bound<'_, PyString>) -> Result<&'a str, 
         .map_err(|err| format!("{name} is not valid Unicode text: {}", err.value(text.py())))
 }
 
+#[allow(clippy::too_many_arguments)] // the keyword arguments of the Python function
 #[pyfunction]
 #[pyo3(
     signature = (pattern, instring, adj_bonus=5, sep_bonus=10, camel_bonus=10, lead_penalty=-3, max_lead_penalty=-9, unmatched_penalty=-1),
@@ -237,7 +238,7 @@ fn get_best_matches<'py>(
         }
 
         // Sort by score in descending order
-        results.sort_by(|a, b| b.1.cmp(&a.1));
+        results.sort_by_key(|result| std::cmp::Reverse(result.1));
         results
     })?;
     Ok(results
