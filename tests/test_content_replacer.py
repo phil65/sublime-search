@@ -78,6 +78,27 @@ class TestCRLFNormalization:
 
         assert "return 42" in result.content
 
+    @pytest.mark.parametrize(
+        ("content", "old", "new"),
+        [
+            ("a\r\nb\r\nc", "a\r\nb", "a\nb"),
+            ("a\nb\nc", "a\r\nb", "a\nb"),
+            ("a\nb\nc", "a\nb", "a\r\nb"),
+            ("a\nb\nc", "x\r\ny", "x\ny"),
+        ],
+    )
+    def test_line_ending_only_difference_is_no_change(
+        self, content: str, old: str, new: str
+    ) -> None:
+        """old_string and new_string differing only in CRLF vs LF return no_change."""
+        result = try_replace_content(content, old, new)
+        assert not result.success
+        assert result.error_type == "no_change"
+        assert not result.retryable
+
+        with pytest.raises(ValueError, match="different"):
+            replace_content(content, old, new)
+
 
 class TestMultipleMatchesPreviews:
     """Tests for enhanced multiple matches error message with previews."""
@@ -209,6 +230,25 @@ class TestReplaceContentBasic:
         assert result.error_type == "not_found"
         assert result.closest_match is not None
         assert result.closest_match.similarity > 0.8
+
+    @pytest.mark.parametrize(
+        ("content", "old"),
+        [
+            ("hello", "hallo"),
+            ("hello12345", "hallo12346"),
+            ("hello1234567890", "hallo1234667891"),
+        ],
+    )
+    def test_not_found_fuzzy_match_at_exact_threshold(
+        self, content: str, old: str
+    ) -> None:
+        """Exact 0.8 similarity matches must not be dropped when max_len is a multiple of 5."""
+        result = try_replace_content(content, old, "replacement")
+
+        assert not result.success
+        assert result.error_type == "not_found"
+        assert result.closest_match is not None
+        assert result.closest_match.similarity == pytest.approx(0.8)
 
 
 def _replace(content: str, old: str, new: str, **kwargs: Any) -> list[int] | str:

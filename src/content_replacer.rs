@@ -417,16 +417,17 @@ fn replace_lf(
         });
     }
 
+    // Normalize CRLF line endings to LF for consistent matching
+    // This handles the case where content has Windows line endings (\r\n)
+    // but search text has Unix line endings (\n) or vice versa
+    let old_string = old_string.replace("\r\n", "\n");
+    let new_string = new_string.replace("\r\n", "\n");
+
     if old_string == new_string {
         return Err(ReplaceError::NoChange);
     }
 
-    // Normalize CRLF line endings to LF for consistent matching
-    // This handles the case where content has Windows line endings (\r\n)
-    // but search text has Unix line endings (\n) or vice versa
     let content = content.replace("\r\n", "\n");
-    let old_string = old_string.replace("\r\n", "\n");
-    let new_string = new_string.replace("\r\n", "\n");
 
     // Blank text gives the fuzzy strategies nothing to go by: trimmed, it is found everywhere
     let strategies = if old_string.trim().is_empty() {
@@ -1380,7 +1381,9 @@ fn find_best_fuzzy_match(
         let floor = best
             .as_ref()
             .map_or(threshold, |(sim, _, _)| sim.max(threshold));
-        let max_distance = ((1.0 - floor) * max_len as f64).floor() as usize;
+        // Use ceil() so IEEE 754 under-approximation (e.g. (1.0 - 0.8) * 5.0 < 1.0)
+        // does not drop matches at the threshold; the exact threshold is enforced below.
+        let max_distance = ((1.0 - floor) * max_len as f64).ceil() as usize;
         let Some(distance) = bounded_levenshtein(&search_chars, &window_chars, max_distance) else {
             continue;
         };
@@ -2460,5 +2463,65 @@ def other_function():
     #[test]
     fn test_similarity_uses_char_lengths() {
         assert!((calculate_similarity("ää", "äb") - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_fuzzy_match_exact_threshold_multiples_of_five() {
+        for (content, old) in [
+            ("hello", "hallo"),                     // len 5, dist 1 -> 0.8
+            ("hello12345", "hallo12346"),           // len 10, dist 2 -> 0.8
+            ("hello1234567890", "hallo1234667891"), // len 15, dist 3 -> 0.8
+        ] {
+            match replace_content(content, old, "replacement", false, None) {
+                Err(ReplaceError::NotFound {
+                    closest_match: Some(info),
+                    ..
+                }) => {
+                    assert!(
+                        (info.similarity - FUZZY_THRESHOLD).abs() < 1e-12,
+                        "{content:?} vs {old:?}: expected {FUZZY_THRESHOLD}, got {}",
+                        info.similarity
+                    );
+                }
+                other => panic!(
+                    "Expected NotFound with closest_match for {content:?} vs {old:?}, got {other:?}"
+                ),
+            }
+        }
+
+        // Below threshold must still be rejected despite ceil() on the search bound
+        for (content, old) in [
+            ("hello", "haxxo"),           // len 5, dist 2 -> 0.6
+            ("hellox", "haxxox"),         // len 6, dist 2 -> 0.667
+            ("hello12345", "haxxo12346"), // len 10, dist 3 -> 0.7
+        ] {
+            match replace_content(content, old, "replacement", false, None) {
+                Err(ReplaceError::NotFound { closest_match, .. }) => {
+                    assert!(
+                        closest_match.is_none(),
+                        "Expected no closest_match for {content:?} vs {old:?}, got {closest_match:?}"
+                    );
+                }
+                other => panic!(
+                    "Expected NotFound without closest_match for {content:?} vs {old:?}, got {other:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn test_no_change_when_only_line_endings_differ() {
+        for (content, old, new) in [
+            ("a\r\nb\r\nc", "a\r\nb", "a\nb"),
+            ("a\nb\nc", "a\r\nb", "a\nb"),
+            ("a\nb\nc", "a\nb", "a\r\nb"),
+            ("a\nb\nc", "x\r\ny", "x\ny"),
+        ] {
+            let result = replace_content(content, old, new, false, None);
+            assert!(
+                matches!(result, Err(ReplaceError::NoChange)),
+                "Expected NoChange for content={content:?}, old={old:?}, new={new:?}, got {result:?}"
+            );
+        }
     }
 }
